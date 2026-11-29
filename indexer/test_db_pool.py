@@ -25,6 +25,12 @@ class FakeCursor:
     def __init__(self, conn):
         self.conn = conn
 
+    def execute(self, sql, params=None):
+        self.conn.executed.append(sql)
+        if self.conn.dead:  # server side is gone; psycopg2 notices on use
+            self.conn.closed = 2
+            raise psycopg2.OperationalError("server closed the connection")
+
     def __enter__(self):
         return self
 
@@ -40,6 +46,8 @@ class FakeConn:
     def __init__(self, kwargs):
         self.kwargs = kwargs
         self.closed = 0
+        self.dead = False
+        self.executed = []
         self.close_calls = 0
         self.commits = 0
         self.rollbacks = 0
@@ -200,7 +208,10 @@ def _spy_putconn(monkeypatch):
     return calls
 
 
-@pytest.mark.parametrize("exc", [psycopg2.OperationalError, psycopg2.InterfaceError])
+@pytest.mark.parametrize(
+    "exc",
+    [psycopg2.OperationalError, psycopg2.InterfaceError, psycopg2.errors.AdminShutdown],
+)
 def test_broken_connection_error_discards_connection(fake_connect, monkeypatch, exc):
     db.init_pool(minconn=1, maxconn=2, timeout=1)
     calls = _spy_putconn(monkeypatch)
@@ -213,16 +224,137 @@ def test_broken_connection_error_discards_connection(fake_connect, monkeypatch, 
     assert used.rollbacks == 1
 
 
-def test_query_canceled_keeps_connection(fake_connect, monkeypatch):
+@pytest.mark.parametrize(
+    "exc",
+    [
+        psycopg2.errors.QueryCanceled,
+        psycopg2.errors.DeadlockDetected,
+        psycopg2.errors.SerializationFailure,
+        psycopg2.errors.LockNotAvailable,
+    ],
+)
+def test_session_level_errors_keep_connection(fake_connect, monkeypatch, exc):
+    db.init_pool(minconn=1, maxconn=2, timeout=1)
+    calls = _spy_putconn(monkeypatch)
+    with pytest.raises(exc):
+        with db.get_db_cursor() as cur:
+            used = cur.conn
+            raise exc("statement failed, session is fine")
+    assert calls == [(used, False)]
+    assert not used.closed
+    assert used.rollbacks == 1
+
+
+def test_session_level_error_on_closed_connection_discards(fake_connect, monkeypatch):
     db.init_pool(minconn=1, maxconn=2, timeout=1)
     calls = _spy_putconn(monkeypatch)
     with pytest.raises(psycopg2.errors.QueryCanceled):
         with db.get_db_cursor() as cur:
             used = cur.conn
-            raise psycopg2.errors.QueryCanceled("canceling statement due to timeout")
-    assert calls == [(used, False)]
-    assert not used.closed
-    assert used.rollbacks == 1
+            used.closed = 2
+            raise psycopg2.errors.QueryCanceled("x")
+    assert calls == [(used, True)]
+
+
+def _use_and_return(n):
+    """Check out n connections at once and return them all."""
+    with ExitStack() as stack:
+        return [stack.enter_context(db.get_db_cursor()).conn for _ in range(n)]
+
+
+def test_connection_idle_too_long_is_pinged_and_replaced(fake_connect):
+    db.init_pool(minconn=1, maxconn=2, timeout=1)
+    (conn,) = _use_and_return(1)
+    conn.dead = True  # Postgres restarted while it sat idle
+    db._pool.ping_idle = -1  # treat every idle connection as idle too long
+
+    with db.get_db_cursor() as cur:
+        assert cur.conn is not conn
+    assert conn.executed == ["SELECT 1"] and conn.closed
+
+
+def test_unused_startup_connections_are_pinged_too(fake_connect):
+    # The minconn connections opened at pool creation and never used yet must
+    # not be treated as brand-new (unpinged) connections.
+    db.init_pool(minconn=2, maxconn=2, timeout=1)
+    startup = list(fake_connect)
+    for conn in startup:
+        conn.dead = True
+    db._pool.ping_idle = -1
+    with db.get_db_cursor() as cur:
+        assert cur.conn not in startup
+    assert all(c.executed == ["SELECT 1"] and c.closed for c in startup)
+
+
+def test_healthy_idle_connection_ping_then_reused(fake_connect):
+    db.init_pool(minconn=1, maxconn=2, timeout=1)
+    (conn,) = _use_and_return(1)
+    db._pool.ping_idle = -1
+    with db.get_db_cursor() as cur:
+        assert cur.conn is conn
+    assert conn.executed == ["SELECT 1"]
+
+
+def test_recently_used_connection_is_not_pinged(fake_connect):
+    db.init_pool(minconn=1, maxconn=2, timeout=1)
+    (conn,) = _use_and_return(1)
+    with db.get_db_cursor() as cur:
+        assert cur.conn is conn
+    assert conn.executed == []
+
+
+def test_after_one_broken_connection_older_ones_are_pinged(fake_connect):
+    # Both idle connections died in a restart, but they were used recently, so
+    # the idle-time rule alone wouldn't ping them.
+    db.init_pool(minconn=2, maxconn=2, timeout=1)
+    first, second = _use_and_return(2)
+    first.dead = second.dead = True
+
+    # The first request still fails: nothing has told us the server restarted.
+    with pytest.raises(psycopg2.OperationalError):
+        with db.get_db_cursor() as cur:
+            cur.execute("SELECT 42")
+
+    # The failure marks every connection returned before it as suspect, so the
+    # next request pings the other dead one, drops it and gets a fresh one.
+    with db.get_db_cursor() as cur:
+        assert cur.conn not in (first, second)
+    assert first.closed and second.closed
+    assert len(fake_connect) == 3
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"minconn": 3, "maxconn": 2},
+        {"minconn": 0, "maxconn": 0},
+        {"minconn": -1, "maxconn": 2},
+        {"timeout": -1},
+    ],
+)
+def test_invalid_settings_fail_fast(fake_connect, kwargs):
+    with pytest.raises(ValueError):
+        db.init_pool(**kwargs)
+    assert fake_connect == []
+
+
+def test_changed_settings_on_existing_pool_warn(fake_connect, caplog):
+    db.init_pool()
+    pool = db._pool
+    with caplog.at_level("WARNING", logger="indexer.db"):
+        db.init_pool(options="-c statement_timeout=1")
+    assert db._pool is pool
+    assert "only apply after shutdown_pool" in caplog.text
+
+
+def test_shutdown_while_checked_out_does_not_mask_result(fake_connect):
+    db.init_pool(minconn=1, maxconn=2, timeout=1)
+    with db.get_db_cursor():
+        db.shutdown_pool()  # e.g. lifespan shutdown with a request in flight
+    with pytest.raises(ValueError, match="real error"):
+        with db.get_db_cursor():
+            db.shutdown_pool()
+            raise ValueError("real error")
 
 
 def test_commit_on_success_rollback_on_error(fake_connect):

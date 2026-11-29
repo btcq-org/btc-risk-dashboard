@@ -41,6 +41,11 @@ DB_CONNECT_TIMEOUT = int(os.getenv("DB_CONNECT_TIMEOUT", "5"))
 # Seconds the indexer waits for a free pooled connection (pool size is fixed at
 # 20; the indexer is single-threaded, so this only matters if that changes).
 DB_POOL_TIMEOUT = float(os.getenv("DB_POOL_TIMEOUT", "30"))
+# A pooled connection idle for longer than this many seconds is checked with a
+# cheap "SELECT 1" before reuse, so connections that died while idle (Postgres
+# restart, network drop) are replaced instead of failing a request. Busy
+# connections are not pinged. Applies to the API and indexer pools.
+DB_POOL_PING_IDLE = float(os.getenv("DB_POOL_PING_IDLE", "10"))
 
 # ---------------------------------------------------------------------------
 # API database pool (indexer/api.py only; the indexer is not affected)

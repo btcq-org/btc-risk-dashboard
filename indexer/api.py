@@ -21,6 +21,19 @@ API_DB_OPTIONS = (
     f" -c idle_in_transaction_session_timeout={config.API_IDLE_TX_TIMEOUT_MS}"
     " -c default_transaction_read_only=on"
 )
+API_POOL_SETTINGS = dict(
+    minconn=config.API_DB_POOL_MIN,
+    maxconn=config.API_DB_POOL_MAX,
+    timeout=config.API_DB_POOL_TIMEOUT,
+    options=API_DB_OPTIONS,
+    application_name="btcq-api",
+)
+
+# Configure (without connecting) as soon as the API is imported, so that even a
+# pool created lazily by get_db_cursor() -- e.g. with `uvicorn --lifespan off`
+# or when mounted under an app that doesn't forward lifespan events -- gets the
+# API settings rather than the indexer's read-write, no-timeout defaults.
+db.configure(**API_POOL_SETTINGS)
 
 
 @asynccontextmanager
@@ -33,13 +46,7 @@ async def lifespan(app: FastAPI):
     # Lowering the anyio limiter instead would queue excess requests in the
     # event loop with no timeout at all (unbounded latency instead of load
     # shedding), and that limiter is shared by all sync code in the process.
-    db.init_pool(
-        minconn=config.API_DB_POOL_MIN,
-        maxconn=config.API_DB_POOL_MAX,
-        timeout=config.API_DB_POOL_TIMEOUT,
-        options=API_DB_OPTIONS,
-        application_name="btcq-api",
-    )
+    db.init_pool(**API_POOL_SETTINGS)
     try:
         yield
     finally:
@@ -81,13 +88,46 @@ async def db_unavailable_handler(request: Request, exc: Exception):
     )
 
 
-@app.exception_handler(Exception)
-async def unhandled_exception_handler(request: Request, exc: Exception):
-    logger.exception("unhandled error on %s", request.url.path)
-    return JSONResponse(status_code=500, content={"detail": "internal server error"})
+class UnhandledErrorMiddleware:
+    """Turn any other exception into a logged, generic 500.
+
+    This is not an ``@app.exception_handler(Exception)``: Starlette runs that
+    handler in ServerErrorMiddleware, outside CORSMiddleware, so the 500 would
+    have no CORS headers (browsers report an opaque network error), and it
+    re-raises afterwards, so every error would be logged twice. This middleware
+    is added before CORSMiddleware, which therefore wraps it.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        response_started = False
+
+        async def send_wrapper(message):
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except Exception:
+            if response_started:
+                raise  # too late to send a 500; let the server handle it
+            logger.exception("unhandled error on %s", scope.get("path"))
+            response = JSONResponse(
+                status_code=500, content={"detail": "internal server error"}
+            )
+            await response(scope, receive, send)
 
 
-# Add CORS middleware to allow cross-origin requests
+# Middleware added later wraps middleware added earlier, so this order puts
+# CORSMiddleware outside UnhandledErrorMiddleware and every response, including
+# error responses, gets CORS headers.
+app.add_middleware(UnhandledErrorMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],  # Allows all origins

@@ -1,6 +1,9 @@
 """API error-mapping tests. No Postgres: db.get_db_cursor is monkeypatched."""
 
+import subprocess
+import sys
 from contextlib import contextmanager
+from pathlib import Path
 
 import psycopg2
 import psycopg2.errors
@@ -50,11 +53,28 @@ def test_operational_error_returns_503(monkeypatch, client):
     assert r.status_code == 503
 
 
-def test_unexpected_error_returns_generic_500(monkeypatch, client):
+ORIGIN = {"Origin": "https://dashboard.example"}
+
+
+def test_unexpected_error_returns_generic_500_with_cors(monkeypatch, caplog):
     _patch_cursor(monkeypatch, exc=RuntimeError("secret internals"))
-    r = client.get("/stats/overview")
+    # Default client: would raise if the error escaped to the server.
+    client = TestClient(api.app)
+    with caplog.at_level("ERROR"):
+        r = client.get("/stats/overview", headers=ORIGIN)
     assert r.status_code == 500
+    assert r.json() == {"detail": "internal server error"}
     assert "secret" not in r.text
+    assert "access-control-allow-origin" in r.headers
+    logged = [rec for rec in caplog.records if rec.exc_info]
+    assert len(logged) == 1
+
+
+def test_db_error_responses_have_cors_headers(monkeypatch, client):
+    _patch_cursor(monkeypatch, exc=db.PoolTimeout("busy"))
+    r = client.get("/stats/supply", headers=ORIGIN)
+    assert r.status_code == 503
+    assert "access-control-allow-origin" in r.headers
 
 
 class _EmptyCursor:
@@ -104,3 +124,27 @@ def test_lifespan_creates_api_pool_with_session_limits(monkeypatch):
     assert "idle_in_transaction_session_timeout=" in opts
     assert "default_transaction_read_only=on" in opts
     assert len(created) == api.config.API_DB_POOL_MIN
+
+
+def test_lazy_pool_in_api_process_uses_api_settings():
+    """Without the lifespan (e.g. `--lifespan off`), the first request's lazy
+    pool must still get the API settings, not the indexer's defaults."""
+    code = (
+        "import psycopg2\n"
+        "seen = []\n"
+        "class Conn:\n"
+        "    closed = 0\n"
+        "    def close(self): self.closed = 1\n"
+        "def connect(*a, **k):\n"
+        "    seen.append(k)\n"
+        "    return Conn()\n"
+        "psycopg2.connect = connect\n"
+        "from indexer import api, db\n"
+        "pool = db._create_pool()\n"
+        "assert pool.maxconn == api.config.API_DB_POOL_MAX, pool.maxconn\n"
+        "assert seen[0]['application_name'] == 'btcq-api', seen[0]\n"
+        "assert 'statement_timeout=' in seen[0]['options'], seen[0]\n"
+        "assert 'default_transaction_read_only=on' in seen[0]['options']\n"
+    )
+    root = Path(__file__).resolve().parent.parent
+    subprocess.run([sys.executable, "-c", code], cwd=root, check=True)
