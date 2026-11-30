@@ -1,0 +1,164 @@
+# Example nginx config for running in front of the API (uvicorn).
+# Reference only: it is not wired into docker-compose. Adjust paths, ports and
+# server_name, then include it from the http {} block of nginx.conf.
+#
+# Run uvicorn so it trusts X-Forwarded-For only from this nginx:
+#
+#   uvicorn indexer.api:app --host 127.0.0.1 --port 8000 --workers 4 \
+#       --proxy-headers --forwarded-allow-ips=127.0.0.1
+#
+# (Use nginx's address instead of 127.0.0.1 if it runs on another host or
+# container.) uvicorn then sets the request's client address to the real
+# client, so the API's own per-IP limits key on it. Alternatively, leave
+# uvicorn's default and set API_TRUSTED_PROXIES=<nginx ip> for the API.
+#
+# Where limits are enforced: the API's limits (indexer/ratelimit.py) are per
+# worker process, so with 4 workers a client can get up to 4x them. The limits
+# below see every request and are the real enforcement; keep the API's as a
+# safety net.
+
+# --------------------------------------------------------------------------
+# Micro-cache
+# --------------------------------------------------------------------------
+# Shared by all uvicorn workers: one upstream request per key per max-age,
+# whatever the worker count. 50 MB of keys (~400k entries), 1 GB of bodies.
+proxy_cache_path /var/cache/nginx/btcq-api levels=1:2 keys_zone=btcq_api:50m
+                 max_size=1g inactive=10m use_temp_path=off;
+
+# --------------------------------------------------------------------------
+# Rate limits (per client: IPv4 address, or IPv6 /64)
+# --------------------------------------------------------------------------
+# An IPv6 host normally controls a whole /64, so limiting per full IPv6
+# address lets it rotate addresses for a fresh bucket each time. nginx can't
+# mask an address, so this map keys IPv6 clients on the first four groups of
+# $remote_addr (which nginx prints in compressed form):
+#   - four explicit groups: "2001:db8:1:2:..."      -> "2001:db8:1:2"
+#   - "::" within them:     "2001:db8::5"           -> "2001:db8::" (rest is 0)
+# The second rule is approximate (it can merge a few neighbouring /64s into
+# one key, which only makes the limit stricter). IPv4 stays per address.
+# The API does the same exactly (indexer/ratelimit.py, IPV6_PREFIX).
+map $remote_addr $btcq_client {
+    "~^(?<p64>[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}):"  $p64;
+    "~^(?<pz>(?:[0-9a-f]{1,4}:){1,3})(?::|$)"                            $pz:;
+    "~^::"                                                                "::";
+    default                                                               $remote_addr;
+}
+
+# Global: 300 requests/minute = 5 r/s.
+limit_req_zone $btcq_client zone=btcq_global:20m rate=5r/s;
+# /search and /address: 60/minute.
+limit_req_zone $btcq_client zone=btcq_lookup:10m rate=1r/s;
+# /address/status: 60/minute.
+limit_req_zone $btcq_client zone=btcq_status:10m rate=1r/s;
+# Concurrent connections per client.
+limit_conn_zone $btcq_client zone=btcq_conn:10m;
+
+limit_req_status 429;
+limit_conn_status 429;
+
+upstream btcq_api {
+    server 127.0.0.1:8000;
+    # Reuse upstream connections instead of a new TCP connect per request.
+    keepalive 64;
+}
+
+server {
+    listen 80;
+    server_name api.example.com;
+
+    # If nginx itself is behind a load balancer/CDN, restore the client IP
+    # from it first (and only from it), e.g.:
+    #   set_real_ip_from 10.0.0.0/8;
+    #   real_ip_header X-Forwarded-For;
+    #   real_ip_recursive on;
+
+    # Compress for clients. The API also gzips responses >= 1 KB; nginx
+    # passes those through as they are.
+    gzip on;
+    gzip_types application/json;
+    gzip_min_length 1024;
+    gzip_proxied any;
+    gzip_vary on;
+
+    limit_conn btcq_conn 20;
+    # burst lets a page load fire its requests together; nodelay serves the
+    # burst immediately instead of spacing it out.
+    limit_req zone=btcq_global burst=60 nodelay;
+
+    location / {
+        include /etc/nginx/snippets/btcq_proxy.conf;
+    }
+
+    location = /search {
+        limit_req zone=btcq_global burst=60 nodelay;
+        limit_req zone=btcq_lookup burst=10 nodelay;
+        include /etc/nginx/snippets/btcq_proxy.conf;
+    }
+
+    location = /address {
+        limit_req zone=btcq_global burst=60 nodelay;
+        limit_req zone=btcq_lookup burst=10 nodelay;
+        include /etc/nginx/snippets/btcq_proxy.conf;
+    }
+
+    location = /address/status {
+        limit_req zone=btcq_global burst=60 nodelay;
+        limit_req zone=btcq_status burst=10 nodelay;
+        include /etc/nginx/snippets/btcq_proxy.conf;
+    }
+
+    # Debug counters (only served with API_DEBUG_ENDPOINTS=1): never public.
+    location /internal/ {
+        allow 127.0.0.1;
+        deny all;
+        proxy_pass http://btcq_api;
+    }
+}
+
+# --------------------------------------------------------------------------
+# /etc/nginx/snippets/btcq_proxy.conf  (shared by the locations above;
+# limit_req is not inherited once a location sets its own, hence the repeats)
+# --------------------------------------------------------------------------
+# proxy_pass http://btcq_api;
+# proxy_http_version 1.1;
+# proxy_set_header Connection "";              # needed for upstream keepalive
+# proxy_set_header Host $host;
+# proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+# proxy_set_header X-Forwarded-Proto $scheme;
+# # Ask the API for gzip so large JSON crosses the upstream link compressed
+# # (nginx decompresses for the rare client that doesn't accept gzip if
+# # gunzip is enabled).
+# proxy_set_header Accept-Encoding gzip;
+# gunzip on;
+#
+# proxy_cache btcq_api;
+# proxy_cache_methods GET HEAD;
+# # Key on the full URI including the query string. The API normalises
+# # parameter order itself, so different orders are only a few extra entries.
+# # $http_origin is in the key because the API echoes the request's Origin in
+# # Access-Control-Allow-Origin: a copy made for one origin must not be served
+# # to another.
+# proxy_cache_key $scheme$request_method$host$request_uri$http_origin;
+# # The API sends "Vary: Accept-Encoding, Origin". nginx would keep one
+# # variant per distinct client Accept-Encoding string (every browser sends a
+# # different one), each with its own upstream miss. Origin is already in the
+# # key, and the upstream body is always gzip (see Accept-Encoding above;
+# # gunzip serves the rest), so Vary can be ignored for caching. Clients
+# # still receive the Vary header.
+# proxy_ignore_headers Vary;
+# # No proxy_cache_valid: nginx follows the API's Cache-Control
+# # (public, max-age=TTL, stale-while-revalidate=TTL; errors are no-store and
+# # never cached).
+# # One request per key goes upstream on a miss; the rest wait for it
+# # (stampede protection at the edge, across all workers).
+# proxy_cache_lock on;
+# proxy_cache_lock_timeout 5s;
+# # Serve the old copy while one request refreshes it, and if the API is down.
+# proxy_cache_use_stale updating error timeout http_500 http_502 http_503 http_504;
+# proxy_cache_background_update on;
+# # Revalidate expired entries with If-None-Match (the API answers 304).
+# proxy_cache_revalidate on;
+# add_header X-Cache-Status $upstream_cache_status always;
+#
+# proxy_connect_timeout 2s;
+# proxy_read_timeout 15s;

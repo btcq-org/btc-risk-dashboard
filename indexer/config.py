@@ -80,6 +80,67 @@ API_COUNT_CAP = int(os.getenv("API_COUNT_CAP", "10000"))
 API_UTXO_COUNT_CAP = int(os.getenv("API_UTXO_COUNT_CAP", "100000"))
 
 # ---------------------------------------------------------------------------
+# API response cache (indexer/cache.py; in-process, one per uvicorn worker)
+# ---------------------------------------------------------------------------
+# 0 bypasses the cache entirely (every request queries Postgres and responses
+# are sent with Cache-Control: no-store). For debugging.
+API_CACHE_ENABLED = bool(int(os.getenv("API_CACHE_ENABLED", "1")))
+# TTL in seconds per endpoint group (0 = don't cache that group):
+#   STATS: /stats/overview, /stats/supply, /address/stats
+#   LATEST: /latest/blocks, /latest/utxos, /latest/addresses
+#   ADDRESS_STATUS: /address/status
+#   LOOKUP: /search, /address
+API_CACHE_TTL_STATS = float(os.getenv("API_CACHE_TTL_STATS", "60"))
+API_CACHE_TTL_LATEST = float(os.getenv("API_CACHE_TTL_LATEST", "15"))
+API_CACHE_TTL_ADDRESS_STATUS = float(os.getenv("API_CACHE_TTL_ADDRESS_STATUS", "60"))
+API_CACHE_TTL_LOOKUP = float(os.getenv("API_CACHE_TTL_LOOKUP", "30"))
+# TTL for "not found" lookups: /address 404s and /search with no results.
+# Short, so an address that appears in the next block shows up soon. 0 = don't cache.
+API_CACHE_TTL_NEGATIVE = float(os.getenv("API_CACHE_TTL_NEGATIVE", "10"))
+# How long past its TTL an entry may still be served while one thread refreshes
+# it. Unset = the entry's own TTL (an entry is usable for 2 x TTL in total).
+_stale_s = os.getenv("API_CACHE_STALE_SECONDS", "").strip()
+API_CACHE_STALE_SECONDS = float(_stale_s) if _stale_s else None
+# Seconds a request waits for another thread's in-progress load of the same
+# key before running the query itself. If the other load fails, waiters get
+# its error at once; this timeout only matters when that load hangs. Unset =
+# the longest a load can legitimately take: pool wait + connect + 3
+# statements at the statement timeout (5 + 5 + 3 x 5 = 25 s by default).
+_wait_s = os.getenv("API_CACHE_WAIT_TIMEOUT", "").strip()
+API_CACHE_WAIT_TIMEOUT = (
+    float(_wait_s)
+    if _wait_s
+    else API_DB_POOL_TIMEOUT + DB_CONNECT_TIMEOUT + 3 * API_STATEMENT_TIMEOUT_MS / 1000
+)
+# Maximum entries per group (LRU eviction beyond this).
+API_CACHE_SIZE_STATS = int(os.getenv("API_CACHE_SIZE_STATS", "16"))
+API_CACHE_SIZE_LATEST = int(os.getenv("API_CACHE_SIZE_LATEST", "256"))
+API_CACHE_SIZE_ADDRESS_STATUS = int(os.getenv("API_CACHE_SIZE_ADDRESS_STATUS", "2000"))
+API_CACHE_SIZE_LOOKUP = int(os.getenv("API_CACHE_SIZE_LOOKUP", "10000"))
+# Maximum size of the cached response bodies per group, in MiB (LRU eviction
+# beyond this). /address/status?limit=1000 is ~150 KB, so 2000 such entries
+# would otherwise hold ~300 MB per worker.
+API_CACHE_MAX_MB = int(os.getenv("API_CACHE_MAX_MB", "64"))
+# 1 enables GET /internal/cache-stats (hit/miss/stale/eviction counters).
+API_DEBUG_ENDPOINTS = bool(int(os.getenv("API_DEBUG_ENDPOINTS", "0")))
+
+# ---------------------------------------------------------------------------
+# API rate limits (indexer/ratelimit.py; per client IP, per uvicorn worker)
+# ---------------------------------------------------------------------------
+# Requests per minute per client IP; 0 disables that limit. Every request
+# counts against the global limit; the endpoint limits apply on top of it
+# (/search and /address each have their own bucket).
+API_RATE_LIMIT_ENABLED = bool(int(os.getenv("API_RATE_LIMIT_ENABLED", "1")))
+API_RATE_LIMIT_PER_MIN = int(os.getenv("API_RATE_LIMIT_PER_MIN", "300"))
+API_RATE_LIMIT_SEARCH_PER_MIN = int(os.getenv("API_RATE_LIMIT_SEARCH_PER_MIN", "60"))
+API_RATE_LIMIT_ADDRESS_STATUS_PER_MIN = int(
+    os.getenv("API_RATE_LIMIT_ADDRESS_STATUS_PER_MIN", "60")
+)
+# Comma-separated IPs/CIDRs of reverse proxies whose X-Forwarded-For is
+# trusted. Empty (default) = trust nobody and key on the socket peer address.
+API_TRUSTED_PROXIES = os.getenv("API_TRUSTED_PROXIES", "")
+
+# ---------------------------------------------------------------------------
 # Indexer tuning
 # ---------------------------------------------------------------------------
 # Blocks per catch-up chunk when using process_range (RPC mode)
