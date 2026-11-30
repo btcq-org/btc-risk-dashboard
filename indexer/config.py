@@ -36,6 +36,35 @@ DB_PORT = int(os.getenv("DB_PORT", "5432"))
 DB_NAME = os.getenv("DB_NAME", "postgres")
 DB_USER = os.getenv("DB_USER", "indexer")
 DB_PASS = os.getenv("DB_PASS", "password")
+# Seconds to wait for a TCP connection to Postgres before giving up.
+DB_CONNECT_TIMEOUT = int(os.getenv("DB_CONNECT_TIMEOUT", "5"))
+# Seconds the indexer waits for a free pooled connection (pool size is fixed at
+# 20; the indexer is single-threaded, so this only matters if that changes).
+DB_POOL_TIMEOUT = float(os.getenv("DB_POOL_TIMEOUT", "30"))
+# A pooled connection idle for longer than this many seconds is checked with a
+# cheap "SELECT 1" before reuse, so connections that died while idle (Postgres
+# restart, network drop) are replaced instead of failing a request. Busy
+# connections are not pinged. Applies to the API and indexer pools.
+DB_POOL_PING_IDLE = float(os.getenv("DB_POOL_PING_IDLE", "10"))
+
+# ---------------------------------------------------------------------------
+# API database pool (indexer/api.py only; the indexer is not affected)
+# ---------------------------------------------------------------------------
+# Every uvicorn worker process opens its own pool, so size it with:
+#   uvicorn_workers * API_DB_POOL_MAX + indexer pool (20) + headroom
+#       < Postgres max_connections (default 100)
+# e.g. 4 workers * 10 + 20 + ~10 for psql/maintenance = 70 < 100.
+# psycopg2 keeps at most API_DB_POOL_MIN connections idle and closes the rest
+# when they are returned, so under steady load set MIN close to MAX to avoid
+# reconnecting on every request.
+API_DB_POOL_MIN = int(os.getenv("API_DB_POOL_MIN", "2"))
+API_DB_POOL_MAX = int(os.getenv("API_DB_POOL_MAX", "10"))
+# Seconds a request waits for a free connection before getting a 503.
+API_DB_POOL_TIMEOUT = float(os.getenv("API_DB_POOL_TIMEOUT", "5"))
+# Server-side limits for API sessions (milliseconds). A query running longer
+# than API_STATEMENT_TIMEOUT_MS is cancelled and the request gets a 504.
+API_STATEMENT_TIMEOUT_MS = int(os.getenv("API_STATEMENT_TIMEOUT_MS", "5000"))
+API_IDLE_TX_TIMEOUT_MS = int(os.getenv("API_IDLE_TX_TIMEOUT_MS", "10000"))
 
 # ---------------------------------------------------------------------------
 # Indexer tuning
