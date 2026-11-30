@@ -418,6 +418,103 @@ def bulk_insert_block_log_copy(cur, block_rows):
     execute_values(cur, insert_sql, block_rows, page_size=DB_PAGE_ROWS)
 
 
+def increment_scanned_blocks(cur, n):
+    """Add n to stats.scanned_blocks, but only if the counter exists.
+
+    The counter is created with the right baseline by schema.sql (fresh
+    schema) or by `python -m indexer.cmd.migrate_indexes` (existing database).
+    Creating it here would start it at n while block_log already holds more
+    rows; while it is missing the API counts block_log itself.
+    """
+    cur.execute(
+        "UPDATE stats SET value = value + %s WHERE key = 'scanned_blocks'", (n,)
+    )
+
+
+def insert_block_log(cur, block_rows):
+    """Insert block_log rows and add their number to stats.scanned_blocks.
+
+    Call it inside the block's transaction: the counter and the rows commit or
+    roll back together, so /stats/overview can read the counter instead of
+    running COUNT(*) over block_log.
+    """
+    if not block_rows:
+        return
+    bulk_insert_block_log_copy(cur, block_rows)
+    increment_scanned_blocks(cur, len(block_rows))
+
+
+# Indexes on utxos that are only created once the bulk load is done: every
+# index on utxos slows the per-block COPY/DELETE, which matters most during
+# catch-up (and the read_utxo() import), so they are built afterwards rather
+# than by schema.sql. (name, columns):
+#   utxos_address_idx:        /search, /address (WHERE address = ?)
+#   utxos_created_block_idx:  /latest/utxos, /stats/overview (by created_block)
+#   utxos_spent_created_block_idx: /latest/utxos?spent=true (partial; empty
+#                             while spent outputs are deleted)
+DEFERRED_UTXO_INDEXES = (
+    ("utxos_address_idx", "(address)"),
+    ("utxos_created_block_idx", "(created_block DESC)"),
+    ("utxos_spent_created_block_idx", "(created_block DESC) WHERE spent"),
+)
+
+
+def create_deferred_utxo_indexes():
+    """Create any missing DEFERRED_UTXO_INDEXES, then the utxos primary key.
+
+    Runs on every start after catch-up, so on an existing database it must not
+    lock utxos: missing indexes are built with CREATE INDEX CONCURRENTLY on a
+    dedicated autocommit connection, like `python -m indexer.cmd.migrate_indexes`
+    (run that first on large databases: the build here holds up block sync
+    until it finishes, tens of minutes on mainnet). Both use IF NOT EXISTS, so
+    whichever starts second skips the index instead of blocking. An INVALID
+    index left by a failed build is reported, not retried.
+    """
+    from .cmd.migrate_indexes import connect, index_info
+
+    conn = connect(application_name="btcq-indexer")
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET statement_timeout = 0")
+            for name, columns in DEFERRED_UTXO_INDEXES:
+                info = index_info(cur, name)
+                if info is not None:
+                    if info["building_pid"] is not None:
+                        print(
+                            f"Index {name} is being built by another session "
+                            f"(pid {info['building_pid']}); not waiting for it"
+                        )
+                    elif not info["valid"]:
+                        print(
+                            f"WARNING: index {name} is INVALID (failed build); run "
+                            "`python -m indexer.cmd.migrate_indexes --rebuild-invalid`"
+                        )
+                    continue
+                print(f"Creating index {name} on utxos {columns} concurrently...")
+                start = time.time()
+                cur.execute(
+                    f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON utxos {columns}"
+                )
+                print(f"Created index {name} in {time.time() - start:.1f}s")
+    finally:
+        conn.close()
+
+    with db.get_db_cursor() as cur:
+        # Check if primary key exists before adding it
+        cur.execute("""
+            DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'utxos_pkey'
+                    AND conrelid = 'utxos'::regclass
+                ) THEN
+                    ALTER TABLE utxos ADD PRIMARY KEY (txid, vout);
+                END IF;
+            END $$;
+        """)
+
+
 def bulk_delete_utxos(cur, spend_rows):
     """
     Delete UTXOs that have been spent and return their addresses, values and script types.
@@ -509,6 +606,14 @@ def recalculate_stats_from_db(cur):
     This function directly queries the database and updates the stats table with
     the current counts and balances.
     """
+    # Block count read by /stats/overview (normally kept by insert_block_log)
+    cur.execute("""
+        INSERT INTO stats (key, value)
+        SELECT 'scanned_blocks', COUNT(*)::bigint
+        FROM block_log
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+    """)
+
     # Recalculate total UTXO count and total balance
     cur.execute("""
         INSERT INTO stats (key, value)
@@ -704,8 +809,8 @@ def process_single_block(height):
                         f"[Block {height}] Deleted {spend_count} spent UTXOs in {spend_time:.3f}s ({rows_per_sec:.0f} rows/sec)"
                     )
 
-            # Insert block log entry
-            bulk_insert_block_log_copy(cur, [(height, blockhash, block_ts)])
+            # Insert block log entry (and count it in stats.scanned_blocks)
+            insert_block_log(cur, [(height, blockhash, block_ts)])
 
             # Calculate net changes for stats (additions - deletions)
             net_total_utxo = total_utxo - sum(deleted_type_counts.values())
@@ -927,7 +1032,7 @@ def process_range_legacy(start_height, end_height, chunk_size=CHUNK_SIZE):
                     print(
                         f"[Chunk {chunk_start}-{chunk_end}] Inserting {block_count} block_log entries using COPY..."
                     )
-                    bulk_insert_block_log_copy(cur, block_vals)
+                    insert_block_log(cur, block_vals)
                     block_log_time = time.time() - block_log_start
                     print(
                         f"[Chunk {chunk_start}-{chunk_end}] Inserted {block_count} block_log entries in {block_log_time:.3f}s"
@@ -1091,11 +1196,16 @@ def read_utxo(height: int = 840_000, batch_size: int = 1_000_000):
                 END IF;
             END $$;
         """)
-        cur.execute("CREATE INDEX IF NOT EXISTS utxos_address_idx ON utxos (address);")
+        # This process just bulk-loaded utxos and nothing else writes to it,
+        # so a plain build inside the import transaction is fine here.
+        for name, columns in DEFERRED_UTXO_INDEXES:
+            cur.execute(f"CREATE INDEX IF NOT EXISTS {name} ON utxos {columns}")
         cur.execute(
             "INSERT INTO block_log (block_height, block_hash, block_timestamp) VALUES (%s, %s, 0) ON CONFLICT DO NOTHING;",
             (height, "0" * 64),
         )
+        # block_log has no unique constraint, so the row above is always added.
+        increment_scanned_blocks(cur, 1)
         index_time = time.time() - index_start
         print(
             f"Created indexes and updated block_log in {index_time:.3f}s",
@@ -1215,6 +1325,12 @@ def main():
             db.shutdown_pool()
             sys.exit(0)
 
+        # Catch-up is done: create the utxos indexes deferred until now (see
+        # DEFERRED_UTXO_INDEXES) if they are missing. Also before a
+        # STOP_AT_HEIGHT exit, so a database built to a fixed height has them.
+        print("Creating deferred utxos indexes (if missing)...")
+        create_deferred_utxo_indexes()
+
         if STOP_AT_HEIGHT is not None:
             print(f"Catch-up complete (stopped at height {STOP_AT_HEIGHT}). Exiting.")
             db.shutdown_pool()
@@ -1222,26 +1338,6 @@ def main():
 
         # Continuous polling loop
         print("Catch-up complete. Entering continuous sync mode...")
-
-        # Recreate address index if missing
-        with db.get_db_cursor() as cur:
-            cur.execute(
-                "CREATE INDEX IF NOT EXISTS utxos_address_idx ON utxos (address);"
-            )
-            # Check if primary key exists before adding it
-            cur.execute("""
-                DO $$
-                BEGIN
-                    IF NOT EXISTS (
-                        SELECT 1 FROM pg_constraint
-                        WHERE conname = 'utxos_pkey'
-                        AND conrelid = 'utxos'::regclass
-                    ) THEN
-                        ALTER TABLE utxos ADD PRIMARY KEY (txid, vout);
-                    END IF;
-                END $$;
-            """)
-            cur.connection.commit()
 
         while not shutdown_requested:
             try:
