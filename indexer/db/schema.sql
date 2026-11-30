@@ -51,6 +51,15 @@ CREATE TABLE IF NOT EXISTS utxos (
 -- Index on address for lookups
 -- CREATE INDEX IF NOT EXISTS utxos_address_idx ON utxos (address);
 
+-- Index on created_block for /latest/utxos and the per-block address count in
+-- /stats/overview.
+-- CREATE INDEX IF NOT EXISTS utxos_created_block_idx ON utxos (created_block DESC);
+--
+-- Both utxos indexes are deliberately NOT created here: extra indexes slow the
+-- catch-up bulk load, so main.py creates them once catch-up is done (and
+-- read_utxo() after its import). Existing databases get them, without
+-- blocking writes, from `python -m indexer.cmd.migrate_indexes`.
+
 -- =======================
 -- Address Status (table updated by indexer; has reused, created_block, etc.)
 -- =======================
@@ -70,8 +79,17 @@ CREATE TABLE IF NOT EXISTS address_status (
     PRIMARY KEY (address)
 );
 
-CREATE INDEX IF NOT EXISTS address_status_script_pub_type_idx ON address_status (script_pub_type);
-CREATE INDEX IF NOT EXISTS address_status_address_idx ON address_status (address);
+-- Read paths of the API (see indexer/cmd/migrate_indexes.py, which adds the
+-- same indexes to existing databases). Lookups by address use the primary key.
+-- Each index adds write cost to the indexer's per-block address_status upserts,
+-- and indexing balance_sat means balance updates can no longer be HOT updates.
+--   /latest/addresses                       ORDER BY created_block DESC
+CREATE INDEX IF NOT EXISTS address_status_created_block_idx ON address_status (created_block DESC);
+--   /address/status (no script_type filter) ORDER BY balance_sat DESC
+CREATE INDEX IF NOT EXISTS address_status_balance_idx ON address_status (balance_sat DESC);
+--   /address/status?script_type=...         WHERE script_pub_type = ? ORDER BY balance_sat DESC
+--   (also serves plain script_pub_type lookups, so no separate index on it)
+CREATE INDEX IF NOT EXISTS address_status_type_balance_idx ON address_status (script_pub_type, balance_sat DESC);
 
 -- No-op: address_status is a table, not a materialized view
 CREATE OR REPLACE FUNCTION refresh_address_status() RETURNS void

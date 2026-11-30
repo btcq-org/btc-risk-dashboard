@@ -171,41 +171,45 @@ def stats_overview():
             if key in stats_dict:
                 script_type_counts[script_type] = stats_dict[key]
 
-        # Get block stats directly from block_log table
+        # Latest block: walks block_log_height_idx, reads one row.
         cur.execute("""
-            WITH latest_block_info AS (
-                SELECT block_height, block_hash, scanned_at
-                FROM block_log
-                ORDER BY block_height DESC, scanned_at DESC
-                LIMIT 1
-            )
-            SELECT
-                (SELECT COUNT(*)::bigint FROM block_log) AS scanned_blocks,
-                (SELECT block_height FROM latest_block_info) AS latest_block_height,
-                (SELECT block_hash FROM latest_block_info) AS latest_block_hash,
-                (SELECT scanned_at FROM latest_block_info) AS latest_block_scanned_at
+            SELECT block_height, block_hash, scanned_at
+            FROM block_log
+            ORDER BY block_height DESC, scanned_at DESC
+            LIMIT 1
         """)
-        block_stats_row = cur.fetchone()
-        if block_stats_row and block_stats_row["latest_block_height"] is not None:
-            scanned_blocks = int(block_stats_row["scanned_blocks"])
+        block_row = cur.fetchone()
+        if block_row is not None:
             latest_block = {
-                "height": int(block_stats_row["latest_block_height"]),
-                "hash": block_stats_row["latest_block_hash"],
-                "scanned_at": str(block_stats_row["latest_block_scanned_at"]),
+                "height": int(block_row["block_height"]),
+                "hash": block_row["block_hash"],
+                "scanned_at": str(block_row["scanned_at"]),
             }
-            latest_block_height = int(block_stats_row["latest_block_height"])
+            latest_block_height = int(block_row["block_height"])
         else:
-            scanned_blocks = 0
             latest_block = None
             latest_block_height = None
 
-        # Get address count from the latest block
+        # The indexer keeps stats.scanned_blocks equal to the number of
+        # block_log rows (incremented in the same transaction as each insert;
+        # seeded by `python -m indexer.cmd.migrate_indexes`). Until that
+        # migration has run, count block_log as before.
+        if latest_block is None:
+            scanned_blocks = 0
+        elif "scanned_blocks" in stats_dict:
+            scanned_blocks = stats_dict["scanned_blocks"]
+        else:
+            cur.execute("SELECT COUNT(*)::bigint AS scanned_blocks FROM block_log")
+            scanned_blocks = int(cur.fetchone()["scanned_blocks"])
+
+        # Distinct addresses created in the latest block: an index range scan
+        # on utxos_created_block_idx (one block's outputs).
         if latest_block_height is not None:
             cur.execute(
                 """
                 SELECT COUNT(DISTINCT address)::bigint AS address_count
                 FROM utxos
-                WHERE address IS NOT NULL 
+                WHERE address IS NOT NULL
                   AND address <> ''
                   AND created_block = %s
             """,
@@ -267,49 +271,96 @@ def address_status_list(
     limit: int = Query(100, ge=1, le=1000),
     offset: int = Query(0, ge=0),
 ):
-    """Return address_status rows with optional filtering."""
+    """Return address_status rows with optional filtering, by balance (largest first).
+
+    ``total`` is exact only when ``total_is_estimate`` is false:
+      - no filters: the planner's row estimate for the table (pg_class.reltuples,
+        refreshed by autovacuum/ANALYZE);
+      - filters: the number of matching rows, counted up to API_COUNT_CAP; at
+        the cap, ``total`` is a lower bound;
+      - exact ``address``: 0 or 1, always exact.
+    """
+    if offset > config.API_MAX_OFFSET:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"offset must be at most {config.API_MAX_OFFSET}; narrow the "
+                "results with script_type, reused or address instead of paging "
+                "further"
+            ),
+        )
+
+    where_clauses = []
+    params = []
+    if address:
+        where_clauses.append("address = %s")
+        params.append(address)
+    if script_type:
+        where_clauses.append("script_pub_type = %s")
+        params.append(script_type)
+    if reused is not None:
+        where_clauses.append("reused = %s")
+        params.append(reused)
+    where_sql = ""
+    if where_clauses:
+        where_sql = " WHERE " + " AND ".join(where_clauses)
+
+    # Ordering walks address_status_balance_idx (no script_type filter) or
+    # address_status_type_balance_idx (script_type filter), so the cost is
+    # about offset + limit index entries, not the table size.
+    select_sql = f"""
+        SELECT
+            address,
+            script_pub_type,
+            reused,
+            created_block,
+            created_block_timestamp,
+            balance_sat
+        FROM address_status
+        {where_sql}
+    """
+
     with db.get_db_cursor(cursor_factory=RealDictCursor) as cur:
-        where_clauses = []
-        params = []
-
         if address:
-            where_clauses.append("address = %s")
-            params.append(address)
+            # Primary-key lookup: at most one row, which gives the exact total.
+            cur.execute(select_sql, params)
+            matches = cur.fetchall()
+            total = len(matches)
+            total_is_estimate = False
+            rows = matches[offset : offset + limit]
+        else:
+            cur.execute(
+                select_sql + " ORDER BY balance_sat DESC LIMIT %s OFFSET %s",
+                params + [limit, offset],
+            )
+            rows = cur.fetchall()
 
-        if script_type:
-            where_clauses.append("script_pub_type = %s")
-            params.append(script_type)
-        if reused is not None:
-            where_clauses.append("reused = %s")
-            params.append(reused)
-
-        where_sql = ""
-        if where_clauses:
-            where_sql = " WHERE " + " AND ".join(where_clauses)
-
-        count_sql = f"SELECT COUNT(*)::bigint AS total FROM address_status{where_sql}"
-        cur.execute(count_sql, params)
-        total = int(cur.fetchone()["total"])
-
-        query_sql = f"""
-            SELECT
-                address,
-                script_pub_type,
-                reused,
-                created_block,
-                created_block_timestamp,
-                balance_sat
-            FROM address_status
-            {where_sql}
-            ORDER BY balance_sat DESC
-            LIMIT %s OFFSET %s
-        """
-        query_params = params + [limit, offset]
-        cur.execute(query_sql, query_params)
-        rows = cur.fetchall()
+            estimate = None
+            if not where_clauses:
+                cur.execute(
+                    "SELECT reltuples::bigint AS estimate FROM pg_class"
+                    " WHERE oid = 'address_status'::regclass"
+                )
+                row = cur.fetchone()
+                # reltuples is -1 until the table is first vacuumed/analyzed.
+                if row is not None and row["estimate"] >= 0:
+                    estimate = int(row["estimate"])
+            if estimate is not None:
+                total = estimate
+                total_is_estimate = True
+            else:
+                cap = config.API_COUNT_CAP
+                cur.execute(
+                    "SELECT COUNT(*)::bigint AS total FROM"
+                    f" (SELECT 1 FROM address_status{where_sql} LIMIT %s) t",
+                    params + [cap],
+                )
+                total = int(cur.fetchone()["total"])
+                total_is_estimate = total >= cap
 
     return {
         "total": total,
+        "total_is_estimate": total_is_estimate,
         "limit": limit,
         "offset": offset,
         "results": rows,
@@ -355,29 +406,37 @@ def search(q: str = Query(..., min_length=1)):
         # Set newest block as constant for age score calculation
         newest_block = 940000
 
-        # Search for address - uses address_status table
-        # Optimized to use primary key index on address column
-        # Includes UTXO count from utxos table
+        # Search for address: primary-key lookup on address_status.
         cur.execute(
             """
             SELECT
-                as_table.address,
-                as_table.script_pub_type,
-                as_table.reused,
-                as_table.created_block,
-                as_table.created_block_timestamp,
-                as_table.balance_sat,
-                COUNT(u.txid) AS utxo_count
-            FROM address_status as_table
-            LEFT JOIN utxos u ON u.address = as_table.address
-            WHERE as_table.address = %s
-            GROUP BY as_table.address, as_table.script_pub_type, as_table.reused, 
-                     as_table.created_block, as_table.created_block_timestamp, as_table.balance_sat
+                address,
+                script_pub_type,
+                reused,
+                created_block,
+                created_block_timestamp,
+                balance_sat
+            FROM address_status
+            WHERE address = %s
         """,
             (q,),
         )
         for row in cur.fetchall():
             row["source"] = "address_status"
+
+            # UTXO count, counted up to API_UTXO_COUNT_CAP on utxos_address_idx
+            # (some addresses have millions of outputs). At the cap,
+            # utxo_count is a lower bound.
+            cap = config.API_UTXO_COUNT_CAP
+            cur.execute(
+                """
+                SELECT COUNT(*)::bigint AS utxo_count
+                FROM (SELECT 1 FROM utxos WHERE address = %s LIMIT %s) t
+            """,
+                (q, cap),
+            )
+            row["utxo_count"] = int(cur.fetchone()["utxo_count"])
+            row["utxo_count_capped"] = row["utxo_count"] >= cap
 
             # Calculate address risk score
             address_balance = row["balance_sat"] or 0
@@ -431,30 +490,36 @@ def latest_utxos(
 ):
     """Return the most recent UTXOs created.
     Optionally filter by spent status.
-    Ordered by created_block (most recently created first).
+    Ordered by created_block (most recently created first), then vout.
+    Walks utxos_created_block_idx backwards from the newest block.
     """
+    if config.IS_UTXO:
+        # UTXO mode deletes spent outputs from utxos, so no row is ever spent:
+        # spent=true can only be empty (and as a filter it would read the whole
+        # table to find that out), and spent=false matches every row.
+        if spent:
+            return {"results": []}
+        spent = None
+
+    # created_block_timestamp is the same for every output of a block, so it
+    # can't break ties within created_block; vout does, and sorting one
+    # block's outputs on top of the index order is cheap (incremental sort).
+    where_sql = ""
+    params = []
+    if spent is not None:
+        where_sql = "WHERE spent = %s"
+        params.append(spent)
     with db.get_db_cursor(cursor_factory=RealDictCursor) as cur:
-        if spent is not None:
-            cur.execute(
-                """
-                SELECT *
-                FROM utxos
-                WHERE spent = %s
-                ORDER BY created_block DESC, created_block_timestamp DESC
-                LIMIT %s
-            """,
-                (spent, limit),
-            )
-        else:
-            cur.execute(
-                """
-                SELECT *
-                FROM utxos
-                ORDER BY created_block DESC, created_block_timestamp DESC
-                LIMIT %s
-            """,
-                (limit,),
-            )
+        cur.execute(
+            f"""
+            SELECT *
+            FROM utxos
+            {where_sql}
+            ORDER BY created_block DESC, vout
+            LIMIT %s
+        """,
+            params + [limit],
+        )
         rows = cur.fetchall()
     return {"results": rows}
 
@@ -478,8 +543,11 @@ def latest_blocks(limit: int = Query(20, ge=1, le=100)):
 
 @app.get("/latest/addresses")
 def latest_addresses(limit: int = Query(150, ge=1, le=1000)):
-    """Return the most recently seen addresses from address_status table.
-    Uses created_block index for efficient querying.
+    """Return the most recently created addresses from address_status table.
+    Walks address_status_created_block_idx backwards from the newest block
+    (created by schema.sql, or by `python -m indexer.cmd.migrate_indexes` on
+    existing databases). created_block_timestamp is constant within a block,
+    so ties are broken by address.
     """
     with db.get_db_cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(
@@ -492,7 +560,7 @@ def latest_addresses(limit: int = Query(150, ge=1, le=1000)):
                 created_block_timestamp::text AS created_block_timestamp,
                 balance_sat
             FROM address_status
-            ORDER BY created_block DESC, created_block_timestamp DESC
+            ORDER BY created_block DESC, address
             LIMIT %s
         """,
             (limit,),

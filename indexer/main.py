@@ -418,6 +418,33 @@ def bulk_insert_block_log_copy(cur, block_rows):
     execute_values(cur, insert_sql, block_rows, page_size=DB_PAGE_ROWS)
 
 
+def insert_block_log(cur, block_rows):
+    """Insert block_log rows and add their number to stats.scanned_blocks.
+
+    Call it inside the block's transaction: the counter and the rows commit or
+    roll back together, so /stats/overview can read the counter instead of
+    running COUNT(*) over block_log. migrate_indexes seeds the counter on
+    existing databases.
+    """
+    if not block_rows:
+        return
+    bulk_insert_block_log_copy(cur, block_rows)
+    upsert_stats(cur, [("scanned_blocks", len(block_rows))])
+
+
+# Indexes on utxos that are only created once the bulk load is done: every
+# index on utxos slows the per-block COPY/DELETE, which matters most during
+# catch-up (and the read_utxo() import), so they are built afterwards rather
+# than by schema.sql. Each statement is a no-op when the index already exists
+# (for example built concurrently by `python -m indexer.cmd.migrate_indexes`).
+#   utxos_address_idx:        /search, /address (WHERE address = ?)
+#   utxos_created_block_idx:  /latest/utxos, /stats/overview (by created_block)
+DEFERRED_UTXO_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS utxos_address_idx ON utxos (address);",
+    "CREATE INDEX IF NOT EXISTS utxos_created_block_idx ON utxos (created_block DESC);",
+)
+
+
 def bulk_delete_utxos(cur, spend_rows):
     """
     Delete UTXOs that have been spent and return their addresses, values and script types.
@@ -704,8 +731,8 @@ def process_single_block(height):
                         f"[Block {height}] Deleted {spend_count} spent UTXOs in {spend_time:.3f}s ({rows_per_sec:.0f} rows/sec)"
                     )
 
-            # Insert block log entry
-            bulk_insert_block_log_copy(cur, [(height, blockhash, block_ts)])
+            # Insert block log entry (and count it in stats.scanned_blocks)
+            insert_block_log(cur, [(height, blockhash, block_ts)])
 
             # Calculate net changes for stats (additions - deletions)
             net_total_utxo = total_utxo - sum(deleted_type_counts.values())
@@ -927,7 +954,7 @@ def process_range_legacy(start_height, end_height, chunk_size=CHUNK_SIZE):
                     print(
                         f"[Chunk {chunk_start}-{chunk_end}] Inserting {block_count} block_log entries using COPY..."
                     )
-                    bulk_insert_block_log_copy(cur, block_vals)
+                    insert_block_log(cur, block_vals)
                     block_log_time = time.time() - block_log_start
                     print(
                         f"[Chunk {chunk_start}-{chunk_end}] Inserted {block_count} block_log entries in {block_log_time:.3f}s"
@@ -1091,11 +1118,14 @@ def read_utxo(height: int = 840_000, batch_size: int = 1_000_000):
                 END IF;
             END $$;
         """)
-        cur.execute("CREATE INDEX IF NOT EXISTS utxos_address_idx ON utxos (address);")
+        for sql in DEFERRED_UTXO_INDEXES:
+            cur.execute(sql)
         cur.execute(
             "INSERT INTO block_log (block_height, block_hash, block_timestamp) VALUES (%s, %s, 0) ON CONFLICT DO NOTHING;",
             (height, "0" * 64),
         )
+        # block_log has no unique constraint, so the row above is always added.
+        upsert_stats(cur, [("scanned_blocks", 1)])
         index_time = time.time() - index_start
         print(
             f"Created indexes and updated block_log in {index_time:.3f}s",
@@ -1223,11 +1253,11 @@ def main():
         # Continuous polling loop
         print("Catch-up complete. Entering continuous sync mode...")
 
-        # Recreate address index if missing
+        # Create the utxos indexes deferred until after catch-up (see
+        # DEFERRED_UTXO_INDEXES) if they are missing.
         with db.get_db_cursor() as cur:
-            cur.execute(
-                "CREATE INDEX IF NOT EXISTS utxos_address_idx ON utxos (address);"
-            )
+            for sql in DEFERRED_UTXO_INDEXES:
+                cur.execute(sql)
             # Check if primary key exists before adding it
             cur.execute("""
                 DO $$
