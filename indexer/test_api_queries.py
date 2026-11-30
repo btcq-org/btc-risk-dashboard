@@ -26,7 +26,7 @@ class FakeCursor:
         self._rows = []
         for pattern, rows in self.answers:
             if re.search(pattern, sql):
-                self._rows = [dict(r) for r in rows]
+                self._rows = [dict(r) if isinstance(r, dict) else r for r in rows]
                 break
 
     def fetchall(self):
@@ -87,7 +87,7 @@ def test_utxo_mode_spent_false_drops_the_filter(monkeypatch, fake, client):
     assert r.json() == {"results": [{"txid": "a", "vout": 0}]}
     ((sql, params),) = cur.executed
     assert "spent" not in sql
-    assert "ORDER BY created_block DESC, vout" in sql
+    assert "ORDER BY created_block DESC, txid, vout" in sql
     assert params == [5]
 
 
@@ -432,7 +432,7 @@ def test_migration_keeps_old_index_when_replacement_has_wrong_definition(caplog)
             if "to_regclass" in sql and "pg_index" in sql:
                 # Every index exists and is valid; only the replacement has
                 # the wrong definition.
-                self._rows = [(True, True, wrong, "1 MB")]
+                self._rows = [(True, True, wrong, "1 MB", None)]
 
         def fetchone(self):
             return self._rows[0] if self._rows else None
@@ -459,3 +459,156 @@ def test_migration_keeps_old_index_when_replacement_has_wrong_definition(caplog)
         dry_run=False,
     )
     assert not any("DROP INDEX" in s for s in cur.sql())
+
+
+# --------------------------------------------------------------------------
+# Review follow-ups
+# --------------------------------------------------------------------------
+
+
+def test_deferred_utxo_indexes_build_concurrently_outside_a_transaction(
+    monkeypatch,
+):
+    """On restart the indexer must not lock utxos with a plain CREATE INDEX:
+    missing indexes are built CONCURRENTLY on an autocommit connection,
+    existing ones are skipped, INVALID ones are reported, not retried."""
+    from indexer import main
+    from indexer.cmd import migrate_indexes as m
+
+    cur = FakeCursor()
+
+    class Conn:
+        closed = False
+
+        def cursor(self):
+            @contextmanager
+            def cm():
+                yield cur
+
+            return cm()
+
+        def close(self):
+            self.closed = True
+
+    conn = Conn()
+    monkeypatch.setattr(m, "connect", lambda application_name: conn)
+    status = {
+        "utxos_address_idx": {"valid": True, "building_pid": None},
+        "utxos_created_block_idx": None,
+        "utxos_spent_created_block_idx": {"valid": False, "building_pid": None},
+    }
+    monkeypatch.setattr(m, "index_info", lambda c, name: status[name])
+    pk = FakeCursor()
+
+    @contextmanager
+    def fake_get_db_cursor(cursor_factory=None):
+        yield pk
+
+    monkeypatch.setattr(db, "get_db_cursor", fake_get_db_cursor)
+
+    main.create_deferred_utxo_indexes()
+
+    assert cur.sql() == [
+        "SET statement_timeout = 0",
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS utxos_created_block_idx"
+        " ON utxos (created_block DESC)",
+    ]
+    assert conn.closed
+    assert len(pk.sql()) == 1 and "utxos_pkey" in pk.sql()[0]
+
+
+def test_recalc_recomputes_scanned_blocks():
+    from indexer import main
+
+    cur = FakeCursor()
+    main.recalculate_stats_from_db(cur)
+    assert any(
+        "SELECT 'scanned_blocks', COUNT(*)::bigint FROM block_log" in s
+        for s in cur.sql()
+    )
+
+
+def test_migration_dry_run_takes_no_lock():
+    from indexer.cmd import migrate_indexes as m
+
+    class Conn:
+        autocommit = True
+
+        def __init__(self):
+            self.cur = FakeCursor({r"COUNT\(\*\)": [(5,)]})
+
+        def cursor(self):
+            @contextmanager
+            def cm():
+                yield self.cur
+
+            return cm()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    conn = Conn()
+    m.seed_scanned_blocks(conn, dry_run=True)
+    assert not any("LOCK" in s or "lock_timeout" in s for s in conn.cur.sql())
+    assert not any("INSERT" in s for s in conn.cur.sql())
+    assert conn.autocommit is True
+
+    conn = Conn()
+    m.seed_scanned_blocks(conn, dry_run=False)
+    assert "LOCK TABLE block_log IN SHARE MODE" in conn.cur.sql()
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"API_COUNT_CAP": "0"},
+        {"API_UTXO_COUNT_CAP": "-1"},
+        {"API_MAX_OFFSET": "-5"},
+    ],
+)
+def test_api_rejects_invalid_limits_at_startup(env):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    r = subprocess.run(
+        [sys.executable, "-c", "import indexer.api"],
+        cwd=Path(__file__).resolve().parent.parent,
+        env={**os.environ, **env},
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode != 0
+    assert next(iter(env)) in r.stderr
+
+
+def test_migration_skips_an_index_another_session_is_building(caplog):
+    """A concurrent build in progress looks INVALID; it must not be dropped
+    (even with --rebuild-invalid) or rebuilt."""
+    from indexer.cmd import migrate_indexes as m
+
+    class Cur(FakeCursor):
+        def execute(self, sql, params=None):
+            super().execute(sql, params)
+            if "to_regclass" in sql and "pg_index" in sql:
+                self._rows = [
+                    (False, True, "CREATE INDEX x ON utxos ...", "1 MB", 4242)
+                ]
+
+    cur = Cur()
+    with caplog.at_level("WARNING"):
+        ok = m.ensure_index(
+            cur,
+            "utxos_created_block_idx",
+            "utxos",
+            "(created_block DESC)",
+            rebuild_invalid=True,
+            dry_run=False,
+        )
+    assert ok is False
+    assert len(cur.executed) == 1  # only the status lookup
+    assert "pid 4242" in caplog.text

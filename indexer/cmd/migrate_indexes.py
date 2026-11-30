@@ -25,9 +25,13 @@ address_status_reused_balance_idx address_status (reused, balance_sat DESC)
     /address/status?reused=... and its capped count. Without it a rare
     reused value (e.g. right after the address import, which marks every
     address reused=false) makes both the page and the count read the whole
-    table: LIMIT only stops a scan once enough rows have matched. With
-    script_type as well, the planner walks whichever of the two indexes
-    holds fewer rows.
+    table: LIMIT only stops a scan once enough rows have matched.
+address_status_type_reused_balance_idx
+                                  address_status (script_pub_type, reused, balance_sat DESC)
+    /address/status?script_type=...&reused=... and its capped count. A rare
+    combination of two common values (e.g. reused Taproot addresses) would
+    otherwise walk all rows of that script type, or all rows with that
+    reused value, and filter.
 utxos_spent_created_block_idx     utxos (created_block DESC) WHERE spent
     /latest/utxos?spent=true when IS_UTXO is off. The indexer deletes spent
     outputs in every mode today, so this index is empty and costs nothing to
@@ -123,6 +127,12 @@ STEPS = [
         "address_status",
         "(reused, balance_sat DESC)",
     ),
+    (
+        "create",
+        "address_status_type_reused_balance_idx",
+        "address_status",
+        "(script_pub_type, reused, balance_sat DESC)",
+    ),
     ("create", "utxos_created_block_idx", "utxos", "(created_block DESC)"),
     (
         "create",
@@ -139,7 +149,7 @@ CHECKED_TABLES = ("utxos", "address_status")
 SEED_LOCK_TIMEOUT = "60s"
 
 
-def connect():
+def connect(application_name="btcq-migrate-indexes"):
     conn = psycopg2.connect(
         host=config.DB_HOST,
         port=config.DB_PORT,
@@ -147,7 +157,7 @@ def connect():
         user=config.DB_USER,
         password=config.DB_PASS,
         connect_timeout=config.DB_CONNECT_TIMEOUT,
-        application_name="btcq-migrate-indexes",
+        application_name=application_name,
         # An index build on utxos can run for tens of minutes with no traffic on the
         # socket; keepalives stop NAT/firewalls from dropping it.
         keepalives=1,
@@ -164,7 +174,9 @@ def index_info(cur, name):
     cur.execute(
         """
         SELECT i.indisvalid, i.indisready, pg_get_indexdef(c.oid),
-               pg_size_pretty(pg_relation_size(c.oid))
+               pg_size_pretty(pg_relation_size(c.oid)),
+               (SELECT p.pid FROM pg_stat_progress_create_index p
+                WHERE p.index_relid = c.oid LIMIT 1)
         FROM pg_class c
         JOIN pg_index i ON i.indexrelid = c.oid
         WHERE c.oid = to_regclass(%s)
@@ -174,7 +186,16 @@ def index_info(cur, name):
     row = cur.fetchone()
     if row is None:
         return None
-    return {"valid": row[0], "ready": row[1], "def": row[2], "size": row[3]}
+    # building_pid: a concurrent build still in progress (by this tool in
+    # another terminal, or by the indexer after catch-up). Such an index is
+    # not valid yet, but it isn't a failed build either.
+    return {
+        "valid": row[0],
+        "ready": row[1],
+        "def": row[2],
+        "size": row[3],
+        "building_pid": row[4],
+    }
 
 
 def primary_key_on_address_is_valid(cur, table):
@@ -203,6 +224,8 @@ def invalid_indexes(cur, tables):
         JOIN pg_class c ON c.oid = i.indexrelid
         JOIN pg_class t ON t.oid = i.indrelid
         WHERE NOT i.indisvalid
+          AND NOT EXISTS (SELECT 1 FROM pg_stat_progress_create_index p
+                          WHERE p.index_relid = i.indexrelid)
           AND t.oid = ANY (ARRAY(SELECT to_regclass(x) FROM unnest(%s::text[]) x))
         ORDER BY 1
         """,
@@ -248,6 +271,14 @@ def ensure_index(cur, name, table, columns, rebuild_invalid, dry_run):
             return False
         logger.info("%s: already exists and is valid (%s)", name, info["size"])
         return True
+    if info is not None and info["building_pid"] is not None:
+        logger.warning(
+            "%s: still being built by another session (pid %s); rerun once it "
+            "has finished",
+            name,
+            info["building_pid"],
+        )
+        return False
     if info is not None:
         logger.warning(
             "%s: exists but is INVALID (left by a failed or interrupted "
@@ -321,14 +352,17 @@ def seed_scanned_blocks(conn, dry_run):
     The SHARE lock waits for any in-flight indexer transaction (which inserts
     into block_log and increments the counter together) and blocks new
     block_log inserts until the count is written, so the stored value and the
-    table can't drift apart while we count.
+    table can't drift apart while we count. A dry run takes no lock: it only
+    reports, so it must not hold up the indexer (its comparison may then be
+    off by a block that commits mid-count).
     """
     start = time.monotonic()
     conn.autocommit = False
     try:
         with conn.cursor() as cur:
-            cur.execute(f"SET LOCAL lock_timeout = '{SEED_LOCK_TIMEOUT}'")
-            cur.execute("LOCK TABLE block_log IN SHARE MODE")
+            if not dry_run:
+                cur.execute(f"SET LOCAL lock_timeout = '{SEED_LOCK_TIMEOUT}'")
+                cur.execute("LOCK TABLE block_log IN SHARE MODE")
             cur.execute("SELECT COUNT(*) FROM block_log")
             actual = cur.fetchone()[0]
             cur.execute("SELECT value FROM stats WHERE key = 'scanned_blocks'")

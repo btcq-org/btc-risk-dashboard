@@ -447,25 +447,59 @@ def insert_block_log(cur, block_rows):
 # Indexes on utxos that are only created once the bulk load is done: every
 # index on utxos slows the per-block COPY/DELETE, which matters most during
 # catch-up (and the read_utxo() import), so they are built afterwards rather
-# than by schema.sql. Each statement is a no-op when the index already exists
-# (for example built concurrently by `python -m indexer.cmd.migrate_indexes`).
+# than by schema.sql. (name, columns):
 #   utxos_address_idx:        /search, /address (WHERE address = ?)
 #   utxos_created_block_idx:  /latest/utxos, /stats/overview (by created_block)
 #   utxos_spent_created_block_idx: /latest/utxos?spent=true (partial; empty
 #                             while spent outputs are deleted)
 DEFERRED_UTXO_INDEXES = (
-    "CREATE INDEX IF NOT EXISTS utxos_address_idx ON utxos (address);",
-    "CREATE INDEX IF NOT EXISTS utxos_created_block_idx ON utxos (created_block DESC);",
-    "CREATE INDEX IF NOT EXISTS utxos_spent_created_block_idx"
-    " ON utxos (created_block DESC) WHERE spent;",
+    ("utxos_address_idx", "(address)"),
+    ("utxos_created_block_idx", "(created_block DESC)"),
+    ("utxos_spent_created_block_idx", "(created_block DESC) WHERE spent"),
 )
 
 
 def create_deferred_utxo_indexes():
-    """Create DEFERRED_UTXO_INDEXES and the utxos primary key if missing."""
+    """Create any missing DEFERRED_UTXO_INDEXES, then the utxos primary key.
+
+    Runs on every start after catch-up, so on an existing database it must not
+    lock utxos: missing indexes are built with CREATE INDEX CONCURRENTLY on a
+    dedicated autocommit connection, like `python -m indexer.cmd.migrate_indexes`
+    (run that first on large databases: the build here holds up block sync
+    until it finishes, tens of minutes on mainnet). Both use IF NOT EXISTS, so
+    whichever starts second skips the index instead of blocking. An INVALID
+    index left by a failed build is reported, not retried.
+    """
+    from .cmd.migrate_indexes import connect, index_info
+
+    conn = connect(application_name="btcq-indexer")
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET statement_timeout = 0")
+            for name, columns in DEFERRED_UTXO_INDEXES:
+                info = index_info(cur, name)
+                if info is not None:
+                    if info["building_pid"] is not None:
+                        print(
+                            f"Index {name} is being built by another session "
+                            f"(pid {info['building_pid']}); not waiting for it"
+                        )
+                    elif not info["valid"]:
+                        print(
+                            f"WARNING: index {name} is INVALID (failed build); run "
+                            "`python -m indexer.cmd.migrate_indexes --rebuild-invalid`"
+                        )
+                    continue
+                print(f"Creating index {name} on utxos {columns} concurrently...")
+                start = time.time()
+                cur.execute(
+                    f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON utxos {columns}"
+                )
+                print(f"Created index {name} in {time.time() - start:.1f}s")
+    finally:
+        conn.close()
+
     with db.get_db_cursor() as cur:
-        for sql in DEFERRED_UTXO_INDEXES:
-            cur.execute(sql)
         # Check if primary key exists before adding it
         cur.execute("""
             DO $$
@@ -572,6 +606,14 @@ def recalculate_stats_from_db(cur):
     This function directly queries the database and updates the stats table with
     the current counts and balances.
     """
+    # Block count read by /stats/overview (normally kept by insert_block_log)
+    cur.execute("""
+        INSERT INTO stats (key, value)
+        SELECT 'scanned_blocks', COUNT(*)::bigint
+        FROM block_log
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+    """)
+
     # Recalculate total UTXO count and total balance
     cur.execute("""
         INSERT INTO stats (key, value)
@@ -1154,8 +1196,10 @@ def read_utxo(height: int = 840_000, batch_size: int = 1_000_000):
                 END IF;
             END $$;
         """)
-        for sql in DEFERRED_UTXO_INDEXES:
-            cur.execute(sql)
+        # This process just bulk-loaded utxos and nothing else writes to it,
+        # so a plain build inside the import transaction is fine here.
+        for name, columns in DEFERRED_UTXO_INDEXES:
+            cur.execute(f"CREATE INDEX IF NOT EXISTS {name} ON utxos {columns}")
         cur.execute(
             "INSERT INTO block_log (block_height, block_hash, block_timestamp) VALUES (%s, %s, 0) ON CONFLICT DO NOTHING;",
             (height, "0" * 64),

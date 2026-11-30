@@ -35,6 +35,14 @@ API_POOL_SETTINGS = dict(
 # API settings rather than the indexer's read-write, no-timeout defaults.
 db.configure(**API_POOL_SETTINGS)
 
+# Fail at startup on limits that would make every affected request fail
+# (a negative cap becomes LIMIT -1, which Postgres rejects) or report nothing.
+for _name in ("API_COUNT_CAP", "API_UTXO_COUNT_CAP"):
+    if getattr(config, _name) < 1:
+        raise ValueError(f"{_name} must be at least 1, got {getattr(config, _name)}")
+if config.API_MAX_OFFSET < 0:
+    raise ValueError(f"API_MAX_OFFSET must be >= 0, got {config.API_MAX_OFFSET}")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -317,8 +325,8 @@ def address_status_list(
     # capped count stop after about offset + limit (or cap) matching entries,
     # however rare the filtered value is: no filter -> address_status_balance_idx,
     # script_type -> address_status_type_balance_idx, reused ->
-    # address_status_reused_balance_idx; with both, the planner walks the
-    # index holding fewer rows and filters on the other column.
+    # address_status_reused_balance_idx, both ->
+    # address_status_type_reused_balance_idx.
     select_sql = f"""
         SELECT
             address,
@@ -501,7 +509,7 @@ def latest_utxos(
 ):
     """Return the most recent UTXOs created.
     Optionally filter by spent status.
-    Ordered by created_block (most recently created first), then vout.
+    Ordered by created_block (most recently created first), then txid, vout.
     Walks utxos_created_block_idx backwards from the newest block.
     """
     if config.IS_UTXO:
@@ -517,7 +525,8 @@ def latest_utxos(
     # empty; without it the query would read every output. spent=false and no
     # filter walk utxos_created_block_idx.
     # created_block_timestamp is the same for every output of a block, so it
-    # can't break ties within created_block; vout does, and sorting one
+    # can't break ties within created_block. (txid, vout) is the primary key,
+    # so it makes the order total and the LIMIT cut repeatable; sorting one
     # block's outputs on top of the index order is cheap (incremental sort).
     where_sql = ""
     params = []
@@ -530,7 +539,7 @@ def latest_utxos(
             SELECT *
             FROM utxos
             {where_sql}
-            ORDER BY created_block DESC, vout
+            ORDER BY created_block DESC, txid, vout
             LIMIT %s
         """,
             params + [limit],

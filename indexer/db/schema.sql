@@ -95,6 +95,9 @@ CREATE INDEX IF NOT EXISTS address_status_type_balance_idx ON address_status (sc
 --   /address/status?reused=...              WHERE reused = ? ORDER BY balance_sat DESC
 --   (a rare reused value would otherwise mean reading the whole table)
 CREATE INDEX IF NOT EXISTS address_status_reused_balance_idx ON address_status (reused, balance_sat DESC);
+--   /address/status?script_type=...&reused=...
+--   (a rare combination of two common values, e.g. reused P2TR)
+CREATE INDEX IF NOT EXISTS address_status_type_reused_balance_idx ON address_status (script_pub_type, reused, balance_sat DESC);
 
 -- No-op: address_status is a table, not a materialized view
 CREATE OR REPLACE FUNCTION refresh_address_status() RETURNS void
