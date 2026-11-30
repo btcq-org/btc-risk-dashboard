@@ -165,12 +165,48 @@ def test_max_age_counts_down_with_the_entry(fakedb, client, monkeypatch):
 
 def test_cache_control_values():
     cc = cache.cache_control
-    assert cc(60) == "public, max-age=60, stale-while-revalidate=60"
-    assert cc(60, 45.2) == "public, max-age=15, stale-while-revalidate=60"
+    swr = "stale-while-revalidate=60, stale-if-error=60"
+    assert cc(60) == f"public, max-age=60, {swr}"
+    assert cc(60, 45.2) == f"public, max-age=15, {swr}"
+    # The stale window, not the TTL, bounds downstream stale use.
+    assert cc(60, 0, 5) == (
+        "public, max-age=60, stale-while-revalidate=5, stale-if-error=5"
+    )
+    assert cc(60, 0, 0) == "public, max-age=60"
     # Past its TTL (served stale while another request refreshes it): don't
     # let anything downstream store it again.
     assert cc(60, 61) == "public, max-age=0"
     assert cc(0) == "no-store"
+
+
+def test_header_follows_configured_stale_window(fakedb, client, monkeypatch):
+    monkeypatch.setattr(cache.CACHES["stats"], "stale_window", 0.0)
+    assert client.get("/stats/supply").headers["cache-control"] == (
+        f"public, max-age={int(config.API_CACHE_TTL_STATS)}"
+    )
+    monkeypatch.setattr(cache.CACHES["lookup"], "stale_window", 3.0)
+    fakedb.answers[r"FROM utxos WHERE address = %s GROUP BY"] = []
+    r = client.get("/address", params={"q": "1Missing"})  # negative entry
+    assert r.status_code == 404
+    assert r.headers["cache-control"] == (
+        f"public, max-age={int(config.API_CACHE_TTL_NEGATIVE)},"
+        " stale-while-revalidate=3, stale-if-error=3"
+    )
+
+
+def test_long_keys_count_toward_the_byte_limit(fakedb, client, monkeypatch):
+    """Empty results have tiny bodies; the long q in their keys must still
+    be bounded by max_bytes."""
+    monkeypatch.setattr(cache.CACHES["lookup"], "max_bytes", 100_000)
+    monkeypatch.setattr(config, "API_RATE_LIMIT_ENABLED", False)
+    fakedb.answers[r"FROM address_status WHERE address = %s$"] = []
+    for i in range(100):
+        r = client.get("/search", params={"q": f"{i:04d}" + "x" * 5000})
+        assert r.json() == {"results": []}
+    stats = cache.CACHES["lookup"].stats()
+    assert stats["bytes"] <= 100_000
+    assert stats["entries"] < 20  # ~5.4 KB each
+    assert stats["evictions"] > 80
 
 
 def test_group_ttl_zero_disables_that_group(fakedb, client, monkeypatch):
@@ -342,6 +378,20 @@ def test_large_response_is_gzipped(fakedb, client):
     # Small responses aren't worth compressing.
     small = client.get("/stats/supply", headers={"Accept-Encoding": "gzip"})
     assert "content-encoding" not in small.headers
+
+
+def test_304_keeps_accept_encoding_in_vary(fakedb, client):
+    fakedb.answers = {r"FROM address_status ORDER BY created_block": [ADDR_ROW] * 500}
+    h = {"Accept-Encoding": "gzip", "Origin": "https://x.example"}
+    r = client.get("/latest/addresses?limit=500", headers=h)
+    assert r.headers["content-encoding"] == "gzip"
+    vary200 = {t.strip().lower() for t in r.headers["vary"].split(",")}
+    r2 = client.get(
+        "/latest/addresses?limit=500", headers={**h, "If-None-Match": r.headers["etag"]}
+    )
+    assert r2.status_code == 304
+    vary304 = {t.strip().lower() for t in r2.headers["vary"].split(",")}
+    assert vary304 == vary200 == {"origin", "accept-encoding"}
 
 
 def test_gzip_body_decodes_to_uncompressed_body(fakedb, client):

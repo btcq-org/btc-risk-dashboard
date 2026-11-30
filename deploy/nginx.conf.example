@@ -44,14 +44,23 @@ map $remote_addr $btcq_client {
     default                                                               $remote_addr;
 }
 
-# Global: 300 requests/minute = 5 r/s.
+# Same limits as the API (indexer/ratelimit.py), one zone per API bucket:
+# global: 300 requests/minute = 5 r/s.
 limit_req_zone $btcq_client zone=btcq_global:20m rate=5r/s;
-# /search and /address: 60/minute.
-limit_req_zone $btcq_client zone=btcq_lookup:10m rate=1r/s;
+# /search and /address: 60/minute each, separately.
+limit_req_zone $btcq_client zone=btcq_search:10m rate=1r/s;
+limit_req_zone $btcq_client zone=btcq_address:10m rate=1r/s;
 # /address/status: 60/minute.
 limit_req_zone $btcq_client zone=btcq_status:10m rate=1r/s;
 # Concurrent connections per client.
 limit_conn_zone $btcq_client zone=btcq_conn:10m;
+
+# For the 429 page below: like the API, send CORS headers only on CORS
+# requests (an empty value makes add_header skip the header).
+map $http_origin $btcq_cors_credentials {
+    ""      "";
+    default "true";
+}
 
 limit_req_status 429;
 limit_conn_status 429;
@@ -81,23 +90,42 @@ server {
     gzip_vary on;
 
     limit_conn btcq_conn 20;
-    # burst lets a page load fire its requests together; nodelay serves the
-    # burst immediately instead of spacing it out.
-    limit_req zone=btcq_global burst=60 nodelay;
 
+    # nginx's own 429 would be a bare HTML page with no Retry-After, no
+    # Cache-Control and no CORS headers, so browser code couldn't even read
+    # it. Answer like the API does instead. (limit_req is set per location,
+    # not here, so this named location isn't rate limited itself.)
+    error_page 429 @btcq_rate_limited;
+
+    location @btcq_rate_limited {
+        default_type application/json;
+        add_header Retry-After 1 always;
+        add_header Cache-Control no-store always;
+        # Same CORS answer as the API (allow all origins, with credentials):
+        # echo the Origin. add_header skips it when there is no Origin.
+        add_header Access-Control-Allow-Origin $http_origin always;
+        add_header Access-Control-Allow-Credentials $btcq_cors_credentials always;
+        add_header Vary Origin always;
+        return 429 '{"detail":"rate limit exceeded"}';
+    }
+
+    # burst lets a page load fire its requests together; nodelay serves the
+    # burst immediately instead of spacing it out. limit_req isn't inherited
+    # by a location that sets its own, so each location lists all its zones.
     location / {
+        limit_req zone=btcq_global burst=60 nodelay;
         include /etc/nginx/snippets/btcq_proxy.conf;
     }
 
     location = /search {
         limit_req zone=btcq_global burst=60 nodelay;
-        limit_req zone=btcq_lookup burst=10 nodelay;
+        limit_req zone=btcq_search burst=10 nodelay;
         include /etc/nginx/snippets/btcq_proxy.conf;
     }
 
     location = /address {
         limit_req zone=btcq_global burst=60 nodelay;
-        limit_req zone=btcq_lookup burst=10 nodelay;
+        limit_req zone=btcq_address burst=10 nodelay;
         include /etc/nginx/snippets/btcq_proxy.conf;
     }
 
@@ -116,8 +144,7 @@ server {
 }
 
 # --------------------------------------------------------------------------
-# /etc/nginx/snippets/btcq_proxy.conf  (shared by the locations above;
-# limit_req is not inherited once a location sets its own, hence the repeats)
+# /etc/nginx/snippets/btcq_proxy.conf  (shared by the locations above)
 # --------------------------------------------------------------------------
 # proxy_pass http://btcq_api;
 # proxy_http_version 1.1;
@@ -137,8 +164,12 @@ server {
 # # parameter order itself, so different orders are only a few extra entries.
 # # $http_origin is in the key because the API echoes the request's Origin in
 # # Access-Control-Allow-Origin: a copy made for one origin must not be served
-# # to another.
-# proxy_cache_key $scheme$request_method$host$request_uri$http_origin;
+# # to another. The space separates the fields unambiguously: nginx >= 1.21.1
+# # rejects request lines containing spaces, so $request_uri never has one.
+# # Without it, "/search?q=ab" from origin "https://x" and
+# # "/search?q=abhttps://x" with no Origin would share an entry, and anyone
+# # could plant a response for the first by requesting the second.
+# proxy_cache_key "$scheme$request_method$host$request_uri $http_origin";
 # # The API sends "Vary: Accept-Encoding, Origin". nginx would keep one
 # # variant per distinct client Accept-Encoding string (every browser sends a
 # # different one), each with its own upstream miss. Origin is already in the
@@ -147,14 +178,19 @@ server {
 # # still receive the Vary header.
 # proxy_ignore_headers Vary;
 # # No proxy_cache_valid: nginx follows the API's Cache-Control
-# # (public, max-age=TTL, stale-while-revalidate=TTL; errors are no-store and
-# # never cached).
+# # (public, max-age=<seconds left>, stale-while-revalidate=<stale window>,
+# # stale-if-error=<stale window>; errors are no-store and never cached).
 # # One request per key goes upstream on a miss; the rest wait for it
 # # (stampede protection at the edge, across all workers).
 # proxy_cache_lock on;
 # proxy_cache_lock_timeout 5s;
-# # Serve the old copy while one request refreshes it, and if the API is down.
-# proxy_cache_use_stale updating error timeout http_500 http_502 http_503 http_504;
+# # Serve the old copy while one request refreshes it. Not "error timeout
+# # http_5xx": those would serve stale copies for as long as the API is down,
+# # overriding the response's own limit. Instead the API sends
+# # stale-if-error=<stale window>, so during an outage nginx keeps serving a
+# # stale copy for that long (the same bound as the API's own cache), then
+# # passes the error through. Requires nginx >= 1.11.10.
+# proxy_cache_use_stale updating;
 # proxy_cache_background_update on;
 # # Revalidate expired entries with If-None-Match (the API answers 304).
 # proxy_cache_revalidate on;

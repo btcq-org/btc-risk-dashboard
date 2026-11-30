@@ -80,13 +80,16 @@ class _Flight:
 
 
 class _Entry:
-    __slots__ = ("value", "fresh_until", "stale_until", "size")
+    __slots__ = ("value", "fresh_until", "stale_until", "size", "seq")
 
-    def __init__(self, value, fresh_until, stale_until, size):
+    def __init__(self, value, fresh_until, stale_until, size, seq):
         self.value = value
         self.fresh_until = fresh_until
         self.stale_until = stale_until
         self.size = size
+        # Order in which the load that produced it *started*: a load never
+        # replaces an entry from a load that started after it.
+        self.seq = seq
 
 
 class TTLCache:
@@ -123,6 +126,7 @@ class TTLCache:
         self._data: OrderedDict[Hashable, _Entry] = OrderedDict()
         self._flights: dict[Hashable, _Flight] = {}
         self._bytes = 0
+        self._seq = 0
         self._last_log = clock()
         self._reset_counters()
 
@@ -150,7 +154,8 @@ class TTLCache:
         """Return the cached value for ``key``, loading it with ``loader()``
         when missing or expired. ``ttl_for(value)`` may give a per-value TTL
         (e.g. shorter for "not found"); ``size_of(value)`` its size in bytes
-        for ``max_bytes`` accounting."""
+        for ``max_bytes`` accounting (include the key's size when keys can
+        be large: an empty result for a long key is still a long entry)."""
         now = self.clock()
         stale_entry = None
         with self._lock:
@@ -251,6 +256,9 @@ class TTLCache:
     # ------------------------------------------------------------ internals
 
     def _load_and_store(self, key, loader, ttl_for, size_of, flight, stale_entry):
+        with self._lock:
+            self._seq += 1
+            seq = self._seq
         try:
             value = loader()
         except BaseException as exc:
@@ -277,7 +285,7 @@ class TTLCache:
         size = size_of(value) if size_of is not None else 0
         with self._lock:
             if ttl > 0 and (self.max_bytes is None or size <= self.max_bytes):
-                self._store(key, value, ttl, size)
+                self._store(key, value, ttl, size, seq)
             if flight is not None:
                 flight.value = value
                 flight.ok = True
@@ -290,13 +298,22 @@ class TTLCache:
             del self._flights[key]
         flight.done.set()
 
-    def _store(self, key, value, ttl, size):
+    def stale_for(self, ttl: float) -> float:
+        """The stale window of an entry with this TTL."""
+        return ttl if self.stale_window is None else self.stale_window
+
+    def _store(self, key, value, ttl, size, seq):
         # Called with the lock held.
+        current = self._data.get(key)
+        if current is not None and current.seq > seq:
+            # A load that started later (a waiter that gave up on this slow
+            # one) already stored a newer result: keep it.
+            return
         now = self.clock()
-        stale = ttl if self.stale_window is None else self.stale_window
-        if key in self._data:
+        stale = self.stale_for(ttl)
+        if current is not None:
             self._remove(key)
-        self._data[key] = _Entry(value, now + ttl, now + ttl + stale, size)
+        self._data[key] = _Entry(value, now + ttl, now + ttl + stale, size, seq)
         self._bytes += size
         while len(self._data) > self.max_entries or (
             self.max_bytes is not None and self._bytes > self.max_bytes
@@ -362,19 +379,23 @@ class CachedResponse:
 
     ``created`` is the cache clock when it was rendered, so the max-age sent
     with it can count down instead of restarting at the full TTL on every hit.
-    ``ttl`` 0 means "never store" (client errors): sent as ``no-store``.
+    ``stale`` is the entry's stale window. ``ttl`` 0 means "never store"
+    (client errors): sent as ``no-store``.
     """
 
     status_code: int
     body: bytes
     etag: str
     ttl: float
+    stale: float
     created: float
     headers: tuple = ()
 
     def to_response(self, now: float) -> Response:
         headers = dict(self.headers)
-        headers["Cache-Control"] = cache_control(self.ttl, now - self.created)
+        headers["Cache-Control"] = cache_control(
+            self.ttl, now - self.created, self.stale
+        )
         if self.ttl > 0:
             headers["ETag"] = self.etag
         return Response(
@@ -385,26 +406,37 @@ class CachedResponse:
         )
 
 
-def cache_control(ttl: float, age: float = 0.0) -> str:
-    """Cache-Control for an entry ``age`` seconds into a ``ttl``-second life.
+def cache_control(ttl: float, age: float = 0.0, stale: Optional[float] = None) -> str:
+    """Cache-Control for an entry ``age`` seconds into a ``ttl``-second life
+    with a ``stale``-second stale window (default: same as ``ttl``).
 
-    max-age is the freshness left, not the full TTL, so a browser or proxy
-    never keeps a response longer than this cache would have: worst-case age
-    downstream is ttl + stale-while-revalidate, the same bound the in-process
-    cache has (ttl + stale window). An entry past its TTL (served stale while
-    another request refreshes it) gets max-age=0, so it isn't stored again.
+    max-age is the freshness left, not the full TTL, and both
+    stale-while-revalidate and stale-if-error are the entry's stale window.
+    So a browser or proxy never uses a response for longer than this cache
+    would (ttl + stale window), whether refreshing or while the API is
+    failing. A stale window of 0 sends neither. An entry past its TTL (served
+    stale while another request refreshes it) gets max-age=0, so it isn't
+    stored again.
     """
     if ttl <= 0:
         return "no-store"
     left = ttl - age
     if left <= 0:
         return "public, max-age=0"
-    t = int(ttl)
-    return f"public, max-age={min(t, math.ceil(left))}, stale-while-revalidate={t}"
+    cc = f"public, max-age={min(int(ttl), math.ceil(left))}"
+    s = int(ttl if stale is None else stale)
+    if s > 0:
+        cc += f", stale-while-revalidate={s}, stale-if-error={s}"
+    return cc
 
 
 def _render(
-    status_code: int, content: Any, ttl: float, created: float, headers=None
+    status_code: int,
+    content: Any,
+    ttl: float,
+    stale: float,
+    created: float,
+    headers=None,
 ) -> CachedResponse:
     # Same serialization FastAPI applies to a plain return value with no
     # response_model (jsonable_encoder, then JSONResponse), so bodies are
@@ -414,7 +446,7 @@ def _render(
     # semantically (not byte-) identical.
     etag = 'W/"' + hashlib.blake2b(body, digest_size=16).hexdigest() + '"'
     return CachedResponse(
-        status_code, body, etag, ttl, created, tuple((headers or {}).items())
+        status_code, body, etag, ttl, stale, created, tuple((headers or {}).items())
     )
 
 
@@ -427,6 +459,21 @@ def normalize_q(kwargs: dict) -> dict:
     if isinstance(q, str) and q.strip():
         kwargs = dict(kwargs, q=q.strip())
     return kwargs
+
+
+# Rough fixed cost per entry (key tuple, entry object, dataclass, dict slot).
+ENTRY_OVERHEAD = 400
+
+
+def key_size(key: tuple) -> int:
+    """Approximate bytes a cache key holds: its string values plus a fixed
+    per-entry overhead. Used so that many small results under long keys
+    can't hold more memory than max_bytes."""
+    name, params = key
+    n = ENTRY_OVERHEAD + len(name)
+    for k, v in params:
+        n += len(k) + (len(v.encode()) if isinstance(v, str) else 8)
+    return n
 
 
 def make_key(name: str, kwargs: dict) -> tuple:
@@ -480,11 +527,18 @@ def cached(
                     ttl = 0
                 # Same body/headers as FastAPI's http_exception_handler.
                 return _render(
-                    exc.status_code, {"detail": exc.detail}, ttl, now, exc.headers
+                    exc.status_code,
+                    {"detail": exc.detail},
+                    ttl,
+                    cache.stale_for(ttl),
+                    now,
+                    exc.headers,
                 )
             if is_not_found is not None and is_not_found(result):
-                return _render(200, result, config.API_CACHE_TTL_NEGATIVE, now)
-            return _render(200, result, cache.ttl, now)
+                ttl = config.API_CACHE_TTL_NEGATIVE
+            else:
+                ttl = cache.ttl
+            return _render(200, result, ttl, cache.stale_for(ttl), now)
 
         def enabled():
             return config.API_CACHE_ENABLED and cache.ttl > 0
@@ -492,11 +546,14 @@ def cached(
         def slow_path(kwargs, key):
             if not enabled():
                 return load(kwargs)
+            # The key holds the raw parameters (e.g. a long q), and an empty
+            # result's body is tiny, so the key counts toward max_bytes too.
+            overhead = key_size(key)
             value = cache.get_or_load(
                 key,
                 lambda: load(kwargs),
                 ttl_for=lambda v: v.ttl,
-                size_of=lambda v: len(v.body),
+                size_of=lambda v: len(v.body) + overhead,
             )
             cache.maybe_log_stats()
             return value
@@ -534,6 +591,34 @@ def _etag_matches(if_none_match: str, etag: str) -> bool:
     return any(t.strip().removeprefix("W/") == want for t in if_none_match.split(","))
 
 
+_KEEP_ON_304 = {b"cache-control", b"etag", b"vary", b"date", b"expires"}
+
+
+def _not_modified_headers(headers):
+    """Headers for a 304 built from the 200's headers.
+
+    RFC 9110 15.4.5: a 304 carries the Vary the 200 would have. The 200's
+    ``Vary: Accept-Encoding`` is added later by GZipMiddleware (outside this
+    middleware) and only when it compresses a body, which a 304 doesn't have.
+    So add it here: a cached response may be served gzipped, and a cache
+    refreshing its stored copy from this 304 must keep keying on encoding.
+    """
+    kept = [(k, v) for k, v in headers if k.lower() in _KEEP_ON_304]
+    vary = [
+        t.strip()
+        for k, v in kept
+        if k.lower() == b"vary"
+        for t in v.decode("latin-1").split(",")
+        if t.strip()
+    ]
+    lowered = {t.lower() for t in vary}
+    if "accept-encoding" not in lowered and "*" not in lowered:
+        kept = [(k, v) for k, v in kept if k.lower() != b"vary"]
+        value = ", ".join([*vary, "Accept-Encoding"])
+        kept.append((b"vary", value.encode("latin-1")))
+    return kept
+
+
 class CacheHeadersMiddleware:
     """Response-header rules for the whole API.
 
@@ -543,8 +628,6 @@ class CacheHeadersMiddleware:
     * A 200 whose ETag matches the request's ``If-None-Match`` becomes a
       bodiless 304 with the same validators and caching headers.
     """
-
-    _KEEP_ON_304 = {b"cache-control", b"etag", b"vary", b"date", b"expires"}
 
     def __init__(self, app):
         self.app = app
@@ -573,9 +656,7 @@ class CacheHeadersMiddleware:
                     if _etag_matches(inm, etag):
                         not_modified = True
                         status = 304
-                        headers = [
-                            (k, v) for k, v in headers if k.lower() in self._KEEP_ON_304
-                        ]
+                        headers = _not_modified_headers(headers)
                 message = dict(message, status=status, headers=headers)
             elif message["type"] == "http.response.body" and not_modified:
                 if message.get("more_body", False):

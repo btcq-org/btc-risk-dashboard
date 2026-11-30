@@ -247,6 +247,27 @@ def test_ttl_zero_allowed_negative_rejected():
         TTLCache("t", ttl=-1, max_entries=10)
 
 
+def test_slow_load_does_not_overwrite_a_newer_result(clock):
+    """A waiter gives up on a slow leader and stores a newer result; when the
+    slow leader finally finishes, its older result must not replace it."""
+    c = TTLCache("t", ttl=60, max_entries=10, wait_timeout=0.05, clock=clock)
+    gate = threading.Event()
+    leader_got = []
+
+    def slow_old():
+        assert gate.wait(10)
+        return "old"
+
+    t = threading.Thread(target=lambda: leader_got.append(c.get_or_load("k", slow_old)))
+    t.start()
+    wait_until(lambda: c.stats()["in_flight"] == 1)
+    assert c.get_or_load("k", lambda: "new") == "new"  # waiter timed out
+    gate.set()
+    t.join(10)
+    assert leader_got == ["old"]  # the leader's own caller still gets its result
+    assert c.peek("k") == "new"
+
+
 def test_lru_limit_holds():
     c = TTLCache("t", ttl=60, max_entries=100)
     for i in range(200):
