@@ -54,8 +54,10 @@ CREATE TABLE IF NOT EXISTS utxos (
 -- Index on created_block for /latest/utxos and the per-block address count in
 -- /stats/overview.
 -- CREATE INDEX IF NOT EXISTS utxos_created_block_idx ON utxos (created_block DESC);
+-- /latest/utxos?spent=true (empty while the indexer deletes spent outputs).
+-- CREATE INDEX IF NOT EXISTS utxos_spent_created_block_idx ON utxos (created_block DESC) WHERE spent;
 --
--- Both utxos indexes are deliberately NOT created here: extra indexes slow the
+-- These utxos indexes are deliberately NOT created here: extra indexes slow the
 -- catch-up bulk load, so main.py creates them once catch-up is done (and
 -- read_utxo() after its import). Existing databases get them, without
 -- blocking writes, from `python -m indexer.cmd.migrate_indexes`.
@@ -90,6 +92,9 @@ CREATE INDEX IF NOT EXISTS address_status_balance_idx ON address_status (balance
 --   /address/status?script_type=...         WHERE script_pub_type = ? ORDER BY balance_sat DESC
 --   (also serves plain script_pub_type lookups, so no separate index on it)
 CREATE INDEX IF NOT EXISTS address_status_type_balance_idx ON address_status (script_pub_type, balance_sat DESC);
+--   /address/status?reused=...              WHERE reused = ? ORDER BY balance_sat DESC
+--   (a rare reused value would otherwise mean reading the whole table)
+CREATE INDEX IF NOT EXISTS address_status_reused_balance_idx ON address_status (reused, balance_sat DESC);
 
 -- No-op: address_status is a table, not a materialized view
 CREATE OR REPLACE FUNCTION refresh_address_status() RETURNS void
@@ -199,3 +204,13 @@ CREATE TABLE IF NOT EXISTS stats (
     key TEXT PRIMARY KEY,
     value BIGINT NOT NULL
 );
+
+-- Number of block_log rows, read by /stats/overview instead of COUNT(*). The
+-- indexer only increments it once it exists, so it is (re)set here, in the
+-- same run that creates block_log: stats survives a schema reset
+-- (cmd/nuke.py doesn't drop it), so a counter left over from a previous
+-- schema would otherwise be wrong. Existing databases get it from
+-- `python -m indexer.cmd.migrate_indexes`.
+INSERT INTO stats (key, value)
+SELECT 'scanned_blocks', COUNT(*) FROM block_log
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;

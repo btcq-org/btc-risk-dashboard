@@ -21,6 +21,18 @@ address_status_balance_idx        address_status (balance_sat DESC)
 address_status_type_balance_idx   address_status (script_pub_type, balance_sat DESC)
     /address/status?script_type=... and the capped count for that filter.
     Also serves any plain script_pub_type lookup.
+address_status_reused_balance_idx address_status (reused, balance_sat DESC)
+    /address/status?reused=... and its capped count. Without it a rare
+    reused value (e.g. right after the address import, which marks every
+    address reused=false) makes both the page and the count read the whole
+    table: LIMIT only stops a scan once enough rows have matched. With
+    script_type as well, the planner walks whichever of the two indexes
+    holds fewer rows.
+utxos_spent_created_block_idx     utxos (created_block DESC) WHERE spent
+    /latest/utxos?spent=true when IS_UTXO is off. The indexer deletes spent
+    outputs in every mode today, so this index is empty and costs nothing to
+    maintain; without it the query reads every output to return nothing. If
+    spent outputs are ever kept, it serves the query directly.
 
 Indexes dropped (only after their replacement exists and is valid)
 ------------------------------------------------------------------
@@ -34,8 +46,9 @@ stats.scanned_blocks is set to COUNT(*) FROM block_log, so /stats/overview no
 longer counts block_log on every call. From then on the indexer increments it
 in the same transaction as every block_log insert. The count runs under a SHARE
 lock on block_log (it blocks the indexer's block_log inserts for about a second
-on mainnet, never API reads), so a value written by an indexer that was
-deployed before this migration is corrected rather than kept.
+on mainnet, never API reads), so a wrong value is corrected rather than kept.
+The indexer only increments an existing counter; until it is seeded, the API
+counts block_log itself.
 
 Write cost
 ----------
@@ -54,7 +67,10 @@ opens a transaction) with statement_timeout = 0, because building an index on
 utxos takes a long time. A concurrent build that fails or is interrupted leaves
 an INVALID index behind (pg_index.indisvalid = false): Postgres maintains it on
 every write but never uses it, and CREATE INDEX ... IF NOT EXISTS silently skips
-it. Such indexes are reported, and --rebuild-invalid drops and recreates them.
+it. Such indexes are reported, and --rebuild-invalid drops and recreates them. A
+valid index that has one of these names but a different definition (table,
+columns, order or predicate) is reported and left alone, and the index it would
+replace is not dropped.
 The exit status is non-zero if any index is still missing or invalid at the end.
 
 block_log is a TimescaleDB hypertable (CONCURRENTLY is not supported there); it
@@ -63,6 +79,7 @@ already has block_log_height_idx and is not touched.
 
 import argparse
 import logging
+import re
 import sys
 import time
 
@@ -100,7 +117,19 @@ STEPS = [
         "address_status",
         "address_status_type_balance_idx",
     ),
+    (
+        "create",
+        "address_status_reused_balance_idx",
+        "address_status",
+        "(reused, balance_sat DESC)",
+    ),
     ("create", "utxos_created_block_idx", "utxos", "(created_block DESC)"),
+    (
+        "create",
+        "utxos_spent_created_block_idx",
+        "utxos",
+        "(created_block DESC) WHERE spent",
+    ),
 ]
 
 # Tables whose leftover INVALID indexes (from any failed concurrent build, ours
@@ -189,10 +218,34 @@ def timed(cur, label, sql, params=None):
     logger.info("%s: done in %.1fs", label, time.monotonic() - start)
 
 
+_INDEXDEF_RE = re.compile(r"^CREATE INDEX \S+ ON (?:\S+\.)?(\S+) USING btree (.+)$")
+
+
+def definition_matches(indexdef, table, columns):
+    """True if pg_get_indexdef() output is a plain btree index on ``table``
+    with exactly ``columns`` (column list plus any WHERE predicate, written
+    the way pg_get_indexdef prints it). A UNIQUE index, another table, other
+    columns, ordering or predicate don't match."""
+    m = _INDEXDEF_RE.match(indexdef)
+    return bool(m) and m.group(1) == table and m.group(2) == columns
+
+
 def ensure_index(cur, name, table, columns, rebuild_invalid, dry_run):
-    """Create the index if missing. Returns True if it exists and is valid."""
+    """Create the index if missing. Returns True only if it exists, is valid
+    and has the expected definition, so redundant indexes are never dropped in
+    favour of an index that merely has the right name."""
     info = index_info(cur, name)
     if info is not None and info["valid"]:
+        if not definition_matches(info["def"], table, columns):
+            logger.error(
+                "%s: exists but is not the expected index on %s %s: %s. Left "
+                "untouched; drop or rename it, then rerun",
+                name,
+                table,
+                columns,
+                info["def"],
+            )
+            return False
         logger.info("%s: already exists and is valid (%s)", name, info["size"])
         return True
     if info is not None:
@@ -230,6 +283,9 @@ def ensure_index(cur, name, table, columns, rebuild_invalid, dry_run):
             "%s: not valid after build; rerun with --rebuild-invalid",
             name,
         )
+        return False
+    if not definition_matches(info["def"], table, columns):
+        logger.error("%s: unexpected definition after build: %s", name, info["def"])
         return False
     logger.info("%s: valid (%s)", name, info["size"])
     return True

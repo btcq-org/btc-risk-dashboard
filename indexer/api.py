@@ -171,36 +171,44 @@ def stats_overview():
             if key in stats_dict:
                 script_type_counts[script_type] = stats_dict[key]
 
-        # Latest block: walks block_log_height_idx, reads one row.
+        # Latest block and block count in one statement, so both come from
+        # the same snapshot (under READ COMMITTED each statement gets its own,
+        # and a catch-up chunk committing in between would pair a new height
+        # with an old count). The latest block walks block_log_height_idx.
+        # The count is stats.scanned_blocks, which the indexer increments in
+        # the same transaction as every block_log insert; until it exists
+        # (schema.sql or `python -m indexer.cmd.migrate_indexes` creates it)
+        # COALESCE falls back to counting block_log. That subquery is an
+        # InitPlan, only run when the counter is NULL.
         cur.execute("""
-            SELECT block_height, block_hash, scanned_at
-            FROM block_log
-            ORDER BY block_height DESC, scanned_at DESC
-            LIMIT 1
+            WITH latest_block_info AS (
+                SELECT block_height, block_hash, scanned_at
+                FROM block_log
+                ORDER BY block_height DESC, scanned_at DESC
+                LIMIT 1
+            )
+            SELECT
+                COALESCE(
+                    (SELECT value FROM stats WHERE key = 'scanned_blocks'),
+                    (SELECT COUNT(*)::bigint FROM block_log)
+                ) AS scanned_blocks,
+                (SELECT block_height FROM latest_block_info) AS latest_block_height,
+                (SELECT block_hash FROM latest_block_info) AS latest_block_hash,
+                (SELECT scanned_at FROM latest_block_info) AS latest_block_scanned_at
         """)
-        block_row = cur.fetchone()
-        if block_row is not None:
+        block_stats_row = cur.fetchone()
+        if block_stats_row and block_stats_row["latest_block_height"] is not None:
+            scanned_blocks = int(block_stats_row["scanned_blocks"])
             latest_block = {
-                "height": int(block_row["block_height"]),
-                "hash": block_row["block_hash"],
-                "scanned_at": str(block_row["scanned_at"]),
+                "height": int(block_stats_row["latest_block_height"]),
+                "hash": block_stats_row["latest_block_hash"],
+                "scanned_at": str(block_stats_row["latest_block_scanned_at"]),
             }
-            latest_block_height = int(block_row["block_height"])
+            latest_block_height = int(block_stats_row["latest_block_height"])
         else:
+            scanned_blocks = 0
             latest_block = None
             latest_block_height = None
-
-        # The indexer keeps stats.scanned_blocks equal to the number of
-        # block_log rows (incremented in the same transaction as each insert;
-        # seeded by `python -m indexer.cmd.migrate_indexes`). Until that
-        # migration has run, count block_log as before.
-        if latest_block is None:
-            scanned_blocks = 0
-        elif "scanned_blocks" in stats_dict:
-            scanned_blocks = stats_dict["scanned_blocks"]
-        else:
-            cur.execute("SELECT COUNT(*)::bigint AS scanned_blocks FROM block_log")
-            scanned_blocks = int(cur.fetchone()["scanned_blocks"])
 
         # Distinct addresses created in the latest block: an index range scan
         # on utxos_created_block_idx (one block's outputs).
@@ -305,9 +313,12 @@ def address_status_list(
     if where_clauses:
         where_sql = " WHERE " + " AND ".join(where_clauses)
 
-    # Ordering walks address_status_balance_idx (no script_type filter) or
-    # address_status_type_balance_idx (script_type filter), so the cost is
-    # about offset + limit index entries, not the table size.
+    # Each filter has an index in balance_sat DESC order, so the page and the
+    # capped count stop after about offset + limit (or cap) matching entries,
+    # however rare the filtered value is: no filter -> address_status_balance_idx,
+    # script_type -> address_status_type_balance_idx, reused ->
+    # address_status_reused_balance_idx; with both, the planner walks the
+    # index holding fewer rows and filters on the other column.
     select_sql = f"""
         SELECT
             address,
@@ -495,12 +506,16 @@ def latest_utxos(
     """
     if config.IS_UTXO:
         # UTXO mode deletes spent outputs from utxos, so no row is ever spent:
-        # spent=true can only be empty (and as a filter it would read the whole
-        # table to find that out), and spent=false matches every row.
+        # spent=true can only be empty, and spent=false matches every row.
         if spent:
             return {"results": []}
         spent = None
 
+    # spent=true walks the partial index utxos_spent_created_block_idx
+    # (created_block DESC) WHERE spent, so it stays cheap even though the
+    # indexer currently deletes spent outputs in every mode and the result is
+    # empty; without it the query would read every output. spent=false and no
+    # filter walk utxos_created_block_idx.
     # created_block_timestamp is the same for every output of a block, so it
     # can't break ties within created_block; vout does, and sorting one
     # block's outputs on top of the index order is cheap (incremental sort).

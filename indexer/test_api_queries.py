@@ -265,52 +265,56 @@ def test_search_unknown_address_skips_utxo_count(fake, client):
 # /stats/overview
 # --------------------------------------------------------------------------
 
-LATEST_BLOCK = {"block_height": 900, "block_hash": "00ab", "scanned_at": "t"}
+BLOCK_STATS = {
+    "scanned_blocks": 901,
+    "latest_block_height": 900,
+    "latest_block_hash": "00ab",
+    "latest_block_scanned_at": "t",
+}
 
 
-def test_overview_uses_scanned_blocks_counter(fake, client):
+def _overview(fake, client, block_stats):
     cur = fake(
         {
-            r"FROM stats": [
-                {"key": "scanned_blocks", "value": 901},
-                {"key": "total_utxo", "value": 5},
-            ],
-            r"FROM block_log": [LATEST_BLOCK],
+            r"AS latest_block_height": [block_stats] if block_stats else [],
+            r"FROM stats": [{"key": "total_utxo", "value": 5}],
             r"FROM utxos": [{"address_count": 12}],
         }
     )
-    body = client.get("/stats/overview").json()
+    return cur, client.get("/stats/overview").json()
+
+
+def test_overview_reads_counter_and_latest_block_in_one_statement(fake, client):
+    cur, body = _overview(fake, client, BLOCK_STATS)
     assert body["scanned_blocks"] == 901
     assert body["utxo_count"] == 5
     assert body["address_count"] == 12
     assert body["latest_block"] == {"height": 900, "hash": "00ab", "scanned_at": "t"}
-    assert not any("COUNT(*)" in s and "block_log" in s for s in cur.sql())
+
+    # One snapshot for both values: the counter (with its COUNT fallback) and
+    # the latest block are in the same statement.
+    (block_sql,) = [s for s in cur.sql() if "latest_block_height" in s]
+    assert (
+        "COALESCE( (SELECT value FROM stats WHERE key = 'scanned_blocks'),"
+        " (SELECT COUNT(*)::bigint FROM block_log) ) AS scanned_blocks" in block_sql
+    )
+    assert "ORDER BY block_height DESC, scanned_at DESC LIMIT 1" in block_sql
+    # No other statement counts block_log.
+    others = [s for s in cur.sql() if s != block_sql]
+    assert not any("block_log" in s for s in others)
     per_block = [p for s, p in cur.executed if "COUNT(DISTINCT address)" in s]
     assert per_block == [(900,)]
 
 
-def test_overview_falls_back_to_count_without_counter(fake, client):
-    cur = fake(
-        {
-            r"FROM stats": [{"key": "total_utxo", "value": 5}],
-            r"COUNT\(\*\)::bigint AS scanned_blocks FROM block_log": [
-                {"scanned_blocks": 777}
-            ],
-            r"FROM block_log": [LATEST_BLOCK],
-            r"FROM utxos": [{"address_count": 0}],
-        }
-    )
-    body = client.get("/stats/overview").json()
-    assert body["scanned_blocks"] == 777
-    assert any("COUNT(*)" in s and "block_log" in s for s in cur.sql())
-
-
 def test_overview_empty_database(fake, client):
-    fake()
-    body = client.get("/stats/overview").json()
-    assert body["scanned_blocks"] == 0
-    assert body["latest_block"] is None
-    assert body["address_count"] == 0
+    empty = dict.fromkeys(BLOCK_STATS)
+    empty["scanned_blocks"] = 0
+    for block_stats in (empty, None):
+        cur, body = _overview(fake, client, block_stats)
+        assert body["scanned_blocks"] == 0
+        assert body["latest_block"] is None
+        assert body["address_count"] == 0
+        assert not any("COUNT(DISTINCT" in s for s in cur.sql())
 
 
 # --------------------------------------------------------------------------
@@ -318,20 +322,140 @@ def test_overview_empty_database(fake, client):
 # --------------------------------------------------------------------------
 
 
-def test_insert_block_log_counts_rows_in_the_same_cursor(monkeypatch):
+def test_insert_block_log_increments_only_an_existing_counter(monkeypatch):
     from indexer import main
 
-    calls = []
+    inserted = []
     monkeypatch.setattr(
-        main, "bulk_insert_block_log_copy", lambda cur, rows: calls.append(("ins", cur))
+        main, "bulk_insert_block_log_copy", lambda cur, rows: inserted.append(rows)
     )
-    monkeypatch.setattr(
-        main, "upsert_stats", lambda cur, batch: calls.append(("stats", cur, batch))
-    )
-    cur = object()
-    main.insert_block_log(cur, [(1, "a", 0), (2, "b", 0), (3, "c", 0)])
-    assert calls == [("ins", cur), ("stats", cur, [("scanned_blocks", 3)])]
+    cur = FakeCursor()
+    rows = [(1, "a", 0), (2, "b", 0), (3, "c", 0)]
+    main.insert_block_log(cur, rows)
+    assert inserted == [rows]
+    # An UPDATE, not an upsert: a missing counter stays missing (the API then
+    # counts block_log) instead of starting at 3 next to older rows.
+    assert cur.executed == [
+        ("UPDATE stats SET value = value + %s WHERE key = 'scanned_blocks'", (3,))
+    ]
 
-    calls.clear()
+    inserted.clear()
+    cur = FakeCursor()
     main.insert_block_log(cur, [])
-    assert calls == []
+    assert inserted == [] and cur.executed == []
+
+
+def test_schema_sql_initialises_counter_after_creating_stats():
+    from pathlib import Path
+
+    sql = (Path(__file__).parent / "db" / "schema.sql").read_text()
+    seed = sql.index("SELECT 'scanned_blocks', COUNT(*) FROM block_log")
+    assert sql.index("CREATE TABLE IF NOT EXISTS stats") < seed
+    assert "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value" in sql[seed:]
+
+
+# --------------------------------------------------------------------------
+# migrate_indexes: an index is only accepted with the expected definition
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "indexdef, ok",
+    [
+        (
+            "CREATE INDEX address_status_type_balance_idx ON public.address_status"
+            " USING btree (script_pub_type, balance_sat DESC)",
+            True,
+        ),
+        (  # right name, wrong columns
+            "CREATE INDEX address_status_type_balance_idx ON public.address_status"
+            " USING btree (created_block)",
+            False,
+        ),
+        (  # right columns, wrong order
+            "CREATE INDEX address_status_type_balance_idx ON public.address_status"
+            " USING btree (script_pub_type, balance_sat)",
+            False,
+        ),
+        (  # wrong table
+            "CREATE INDEX address_status_type_balance_idx ON public.p2pk_status"
+            " USING btree (script_pub_type, balance_sat DESC)",
+            False,
+        ),
+        (  # unique
+            "CREATE UNIQUE INDEX address_status_type_balance_idx ON"
+            " public.address_status USING btree (script_pub_type, balance_sat DESC)",
+            False,
+        ),
+        (  # unexpected predicate
+            "CREATE INDEX address_status_type_balance_idx ON public.address_status"
+            " USING btree (script_pub_type, balance_sat DESC) WHERE reused",
+            False,
+        ),
+    ],
+)
+def test_migration_definition_check(indexdef, ok):
+    from indexer.cmd import migrate_indexes as m
+
+    assert (
+        m.definition_matches(
+            indexdef, "address_status", "(script_pub_type, balance_sat DESC)"
+        )
+        is ok
+    )
+
+
+def test_migration_partial_index_definition():
+    from indexer.cmd import migrate_indexes as m
+
+    d = (
+        "CREATE INDEX utxos_spent_created_block_idx ON public.utxos USING btree"
+        " (created_block DESC) WHERE spent"
+    )
+    assert m.definition_matches(d, "utxos", "(created_block DESC) WHERE spent")
+    assert not m.definition_matches(d, "utxos", "(created_block DESC)")
+
+
+def test_migration_keeps_old_index_when_replacement_has_wrong_definition(caplog):
+    """A valid index with the replacement's name but another definition must
+    not lead to dropping address_status_script_pub_type_idx."""
+    from indexer.cmd import migrate_indexes as m
+
+    wrong = (
+        "CREATE INDEX address_status_type_balance_idx ON public.address_status"
+        " USING btree (created_block)"
+    )
+
+    class Cur(FakeCursor):
+        def execute(self, sql, params=None):
+            super().execute(sql, params)
+            if "to_regclass" in sql and "pg_index" in sql:
+                # Every index exists and is valid; only the replacement has
+                # the wrong definition.
+                self._rows = [(True, True, wrong, "1 MB")]
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+    cur = Cur()
+    assert (
+        m.ensure_index(
+            cur,
+            "address_status_type_balance_idx",
+            "address_status",
+            "(script_pub_type, balance_sat DESC)",
+            rebuild_invalid=False,
+            dry_run=False,
+        )
+        is False
+    )
+    valid = {"address_status_type_balance_idx": False}
+    m.drop_redundant_index(
+        cur,
+        "address_status_script_pub_type_idx",
+        "address_status",
+        "address_status_type_balance_idx",
+        valid,
+        dry_run=False,
+    )
+    assert not any("DROP INDEX" in s for s in cur.sql())
