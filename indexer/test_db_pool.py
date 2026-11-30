@@ -526,3 +526,62 @@ def test_checkout_after_shutdown_of_captured_pool_fails_cleanly(fake_connect):
     with pytest.raises(psycopg2.pool.PoolError):
         pool.getconn()
     assert pool._sem._value == 1  # slot not leaked
+
+
+@pytest.fixture
+def recorded_connect(monkeypatch):
+    seen = []
+
+    def connect(*a, **k):
+        seen.append(k["connect_timeout"])
+        return FakeConn(k)
+
+    monkeypatch.setattr(psycopg2, "connect", connect)
+    monkeypatch.setattr(db.config, "DB_CONNECT_TIMEOUT", 5)
+    return seen
+
+
+@pytest.mark.parametrize(
+    "pool_timeout, expected",
+    [
+        (3, 3),  # capped at the time left
+        (2.2, 3),  # whole seconds, rounded up
+        (0.5, 2),  # libpq minimum
+        (0, 2),
+        (30, 5),  # never above DB_CONNECT_TIMEOUT (the indexer's case)
+    ],
+)
+def test_checkout_connect_limited_to_time_left(
+    recorded_connect, pool_timeout, expected
+):
+    db.init_pool(minconn=0, maxconn=1, timeout=pool_timeout)
+    with db.get_db_cursor():
+        pass
+    assert recorded_connect == [expected]
+
+
+def test_startup_connections_use_full_connect_timeout(recorded_connect):
+    db.init_pool(minconn=2, maxconn=2, timeout=0.5)
+    assert recorded_connect == [5, 5]
+
+
+def test_time_spent_waiting_for_a_slot_counts(recorded_connect):
+    db.init_pool(minconn=0, maxconn=1, timeout=4)
+    acquired = threading.Semaphore(0)
+    release = threading.Event()
+    errors = []
+    holder = threading.Thread(target=_hold_cursor, args=(acquired, release, errors))
+    holder.start()
+    assert acquired.acquire(timeout=2)
+    timer = threading.Timer(1.6, release.set)
+    timer.start()
+    try:
+        # Waits ~1.6 s for the slot, so ~2.4 s are left: connect_timeout 3.
+        with db.get_db_cursor():
+            pass
+    finally:
+        release.set()
+        timer.cancel()
+        holder.join(5)
+    assert errors == []
+    assert recorded_connect == [4, 3]

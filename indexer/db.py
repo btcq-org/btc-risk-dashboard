@@ -9,6 +9,7 @@ settings.
 """
 
 import logging
+import math
 import threading
 import time
 from contextlib import contextmanager
@@ -61,6 +62,10 @@ _HEALTHY_CONN_ERRORS = (
 )
 
 
+# libpq treats any connect_timeout below 2 seconds (other than 0) as 2.
+_LIBPQ_MIN_CONNECT_TIMEOUT = 2
+
+
 class PoolTimeout(Exception):
     """No connection became free within the pool timeout."""
 
@@ -86,8 +91,14 @@ class _BlockingPool:
     - limits checkouts with a BoundedSemaphore(maxconn): callers past that
       wait at most ``timeout`` seconds, then get PoolTimeout;
     - holds its lock only for list operations, never while connecting or
-      pinging, so a slow connect only delays the caller that makes it (by at
-      most DB_CONNECT_TIMEOUT), never the others;
+      pinging, so a slow connect only delays the caller that makes it, never
+      the others;
+    - gives a connect made during checkout only the time left until the
+      checkout deadline (``timeout`` after the call started), so a database
+      outage turns into a timely error instead of a full DB_CONNECT_TIMEOUT
+      wait. libpq takes whole seconds with a minimum of 2, so the connect
+      timeout is that remaining time rounded up, at least 2 s and at most
+      DB_CONNECT_TIMEOUT;
     - keeps at most ``minconn`` idle connections and closes the rest when they
       are returned, like psycopg2's pool did.
 
@@ -135,8 +146,16 @@ class _BlockingPool:
     def closed(self):
         return self._closed
 
-    def _connect(self):
-        return psycopg2.connect(**self._connect_kwargs)
+    def _connect(self, deadline=None):
+        kwargs = self._connect_kwargs
+        if deadline is not None:
+            remaining = math.ceil(max(0.0, deadline - time.monotonic()))
+            connect_timeout = max(_LIBPQ_MIN_CONNECT_TIMEOUT, remaining)
+            configured = kwargs.get("connect_timeout")
+            if configured:  # 0 / unset means "no limit" to libpq
+                connect_timeout = min(connect_timeout, configured)
+            kwargs = {**kwargs, "connect_timeout": connect_timeout}
+        return psycopg2.connect(**kwargs)
 
     def mark_broken(self):
         with self._lock:
@@ -160,6 +179,7 @@ class _BlockingPool:
             return False
 
     def getconn(self):
+        deadline = time.monotonic() + self.timeout
         if not self._sem.acquire(timeout=self.timeout):
             raise PoolTimeout(
                 f"no database connection available within {self.timeout}s"
@@ -182,7 +202,7 @@ class _BlockingPool:
                 self.mark_broken()
                 self._close_quietly(conn)
             # No idle connection left: open a new one, outside the lock.
-            return self._connect()
+            return self._connect(deadline)
         except BaseException:
             self._sem.release()
             raise
