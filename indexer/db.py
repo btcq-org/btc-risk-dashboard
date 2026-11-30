@@ -16,7 +16,7 @@ from contextlib import contextmanager
 import psycopg2
 import psycopg2.errors
 import psycopg2.extensions
-from psycopg2.pool import ThreadedConnectionPool
+import psycopg2.pool
 
 from . import config
 
@@ -76,19 +76,27 @@ def _conn_is_broken(conn):
 
 
 class _BlockingPool:
-    """ThreadedConnectionPool that waits (bounded) for a free connection.
+    """Thread-safe connection pool that waits (bounded) for a free connection.
 
-    psycopg2's pool raises PoolError as soon as maxconn connections are checked
-    out. A BoundedSemaphore with maxconn slots is taken before getconn() and
-    released after putconn(), so at most maxconn connections are ever in use and
-    callers past that wait up to ``timeout`` seconds, then get PoolTimeout.
+    psycopg2's ThreadedConnectionPool raises PoolError as soon as maxconn
+    connections are checked out, and it opens new connections while holding
+    its internal lock, so during an outage every caller queues behind every
+    slow connect. This pool instead:
+
+    - limits checkouts with a BoundedSemaphore(maxconn): callers past that
+      wait at most ``timeout`` seconds, then get PoolTimeout;
+    - holds its lock only for list operations, never while connecting or
+      pinging, so a slow connect only delays the caller that makes it (by at
+      most DB_CONNECT_TIMEOUT), never the others;
+    - keeps at most ``minconn`` idle connections and closes the rest when they
+      are returned, like psycopg2's pool did.
 
     Stale connections: psycopg2 only notices a dead socket when it is used, so
     ``conn.closed`` alone can't catch connections that died while idle (e.g.
     Postgres restarted). An idle connection is therefore checked with a cheap
     ``SELECT 1`` before being handed out if either
       - it sat idle longer than ``ping_idle`` seconds, or
-      - it was returned before the last time a connection was found broken
+      - it went idle before the last time a connection was found broken
         (one failure suggests the server restarted, so all older connections
         are suspect).
     Busy connections that are reused within ``ping_idle`` are not pinged.
@@ -106,32 +114,40 @@ class _BlockingPool:
                 f"invalid pool timeout {timeout}: must be >= 0 (check "
                 "API_DB_POOL_TIMEOUT / DB_POOL_TIMEOUT)"
             )
+        self.minconn = minconn
         self.maxconn = maxconn
         self.timeout = timeout
         self.ping_idle = ping_idle
+        self._connect_kwargs = connect_kwargs
         self._sem = threading.BoundedSemaphore(maxconn)
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # guards _idle, _closed, _broken_at
+        self._idle = []  # (conn, monotonic time it went idle), newest last
+        self._closed = False
         self._broken_at = float("-inf")
-        self._pool = ThreadedConnectionPool(minconn, maxconn, **connect_kwargs)
-        # The minconn connections opened up front count as idle from now on,
-        # so they are pinged like any other idle connection.
-        now = time.monotonic()
-        # id(conn) -> monotonic time it went idle
-        self._returned_at = {id(c): now for c in self._pool._pool}
+        try:
+            for _ in range(minconn):
+                self._idle.append((self._connect(), time.monotonic()))
+        except BaseException:
+            self.closeall()
+            raise
+
+    @property
+    def closed(self):
+        return self._closed
+
+    def _connect(self):
+        return psycopg2.connect(**self._connect_kwargs)
 
     def mark_broken(self):
         with self._lock:
             self._broken_at = time.monotonic()
 
-    def _needs_ping(self, conn):
-        with self._lock:
-            returned_at = self._returned_at.pop(id(conn), None)
-            broken_at = self._broken_at
-        if returned_at is None:
-            return False  # brand-new connection
-        return returned_at <= broken_at or (
-            time.monotonic() - returned_at > self.ping_idle
-        )
+    @staticmethod
+    def _close_quietly(conn):
+        try:
+            conn.close()
+        except Exception:
+            pass
 
     @staticmethod
     def _ping(conn):
@@ -149,42 +165,59 @@ class _BlockingPool:
                 f"no database connection available within {self.timeout}s"
             )
         try:
-            # Discard dead connections. Bounded: once the idle list is
-            # drained, getconn() opens a brand-new connection.
-            for _ in range(self.maxconn + 1):
-                conn = self._pool.getconn()
-                needs_ping = self._needs_ping(conn)
+            while True:
+                with self._lock:
+                    if self._closed:
+                        raise psycopg2.pool.PoolError("connection pool is closed")
+                    if not self._idle:
+                        break
+                    conn, idle_since = self._idle.pop()  # most recently used
+                    broken_at = self._broken_at
+                needs_ping = idle_since <= broken_at or (
+                    time.monotonic() - idle_since > self.ping_idle
+                )
                 if not conn.closed and (not needs_ping or self._ping(conn)):
                     return conn
+                # Dead (closed, or failed the ping): drop it and try the next.
                 self.mark_broken()
-                self._pool.putconn(conn, close=True)
-            raise psycopg2.InterfaceError("could not obtain an open connection")
+                self._close_quietly(conn)
+            # No idle connection left: open a new one, outside the lock.
+            return self._connect()
         except BaseException:
             self._sem.release()
             raise
 
     def putconn(self, conn, close=False):
         try:
-            if self._pool.closed:
-                # shutdown_pool() ran while this connection was checked out;
-                # closeall() already closed it. Nothing to return it to.
-                return
-            close = close or _conn_is_broken(conn)
-            if not close:
-                with self._lock:
-                    self._returned_at[id(conn)] = time.monotonic()
-            self._pool.putconn(conn, close=close)
-            if conn.closed:
-                # Discarded (or closed by psycopg2 because more than minconn
-                # were idle): forget it so a new object reusing its id() isn't
-                # mistaken for it.
-                with self._lock:
-                    self._returned_at.pop(id(conn), None)
+            keep = not close and not _conn_is_broken(conn)
+            if keep:
+                # Return the session to a clean state before reuse, as
+                # psycopg2's pool did.
+                status = conn.info.transaction_status
+                if status != psycopg2.extensions.TRANSACTION_STATUS_IDLE:
+                    try:
+                        conn.rollback()
+                    except psycopg2.Error:
+                        keep = False
+            with self._lock:
+                # Checked together with shutdown, under the same lock, so a
+                # concurrent closeall() can't make this raise and hide the
+                # request's own result or error.
+                if keep and not self._closed and len(self._idle) < self.minconn:
+                    self._idle.append((conn, time.monotonic()))
+                    return
+            self._close_quietly(conn)
         finally:
             self._sem.release()
 
     def closeall(self):
-        self._pool.closeall()
+        """Close idle connections and refuse new checkouts. Connections still
+        checked out are closed when they are returned."""
+        with self._lock:
+            self._closed = True
+            idle, self._idle = self._idle, []
+        for conn, _ in idle:
+            self._close_quietly(conn)
 
 
 _pool = None

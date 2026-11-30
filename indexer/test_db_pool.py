@@ -183,7 +183,7 @@ def test_closed_connection_at_checkout_is_replaced(fake_connect):
         assert cur.conn is not dead
         assert not cur.conn.closed
     assert len(fake_connect) == 2
-    assert db._pool._pool._used == {}
+    assert db._pool._sem._value == db._pool.maxconn
 
 
 def test_all_idle_connections_dead_still_returns_fresh_one(fake_connect):
@@ -197,14 +197,14 @@ def test_all_idle_connections_dead_still_returns_fresh_one(fake_connect):
 
 def _spy_putconn(monkeypatch):
     calls = []
-    inner = db._pool._pool
-    real = inner.putconn
+    pool = db._pool
+    real = pool.putconn
 
-    def putconn(conn, key=None, close=False):
+    def putconn(conn, close=False):
         calls.append((conn, close))
-        return real(conn, key=key, close=close)
+        return real(conn, close=close)
 
-    monkeypatch.setattr(inner, "putconn", putconn)
+    monkeypatch.setattr(pool, "putconn", putconn)
     return calls
 
 
@@ -402,14 +402,14 @@ def test_semaphore_released_after_exceptions(fake_connect, monkeypatch):
         for _ in range(maxconn):
             stack.enter_context(db.get_db_cursor())
     assert db._pool._sem._value == maxconn
-    assert db._pool._pool._used == {}
+    assert db._pool._sem._value == db._pool.maxconn
 
 
 def test_indexer_defaults_unchanged(fake_connect):
     db.init_pool()
     pool = db._pool
     assert pool.maxconn == 20
-    assert pool._pool.minconn == 1 and pool._pool.maxconn == 20
+    assert pool.minconn == 1
     kwargs = fake_connect[0].kwargs
     assert "options" not in kwargs  # no statement_timeout, not read-only
     assert kwargs["application_name"] == "btcq-indexer"
@@ -446,3 +446,83 @@ def test_import_opens_no_connection():
         "assert db._pool is None\n"
     )
     subprocess.run([sys.executable, "-c", code], cwd=REPO_ROOT, check=True)
+
+
+def test_slow_connect_does_not_delay_other_callers(monkeypatch):
+    # psycopg2's ThreadedConnectionPool connects while holding its lock, so
+    # concurrent callers that each need a new connection queued behind each
+    # other and could wait far past the pool timeout. Connects now run in
+    # parallel, outside the pool lock.
+    delay = 0.3
+
+    def slow_connect(*a, **k):
+        time.sleep(delay)
+        return FakeConn(k)
+
+    monkeypatch.setattr(psycopg2, "connect", slow_connect)
+    db.init_pool(minconn=0, maxconn=4, timeout=0.05)
+    start = threading.Barrier(4)
+    elapsed, errors = [], []
+
+    def checkout():
+        start.wait()
+        t0 = time.monotonic()
+        try:
+            with db.get_db_cursor():
+                elapsed.append(time.monotonic() - t0)
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=checkout) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    assert errors == []
+    assert len(elapsed) == 4
+    # Serialized connects would take up to 4 * delay for the last caller.
+    assert max(elapsed) < 2 * delay
+
+
+def test_minconn_zero_keeps_no_idle_connection(fake_connect):
+    db.init_pool(minconn=0, maxconn=2, timeout=1)
+    assert fake_connect == []
+    with db.get_db_cursor() as cur:
+        conn = cur.conn
+    assert conn.closed  # not kept: at most minconn (0) idle connections
+    assert db._pool._idle == []
+
+
+def test_only_minconn_connections_stay_idle(fake_connect):
+    db.init_pool(minconn=1, maxconn=3, timeout=1)
+    conns = _use_and_return(3)
+    assert sum(not c.closed for c in conns) == 1
+    assert len(db._pool._idle) == 1
+
+
+def test_shutdown_racing_with_return_does_not_mask_error(fake_connect, monkeypatch):
+    # shutdown_pool() runs after the request decided to keep its connection but
+    # before it is put back: the request must still see its own error.
+    db.init_pool(minconn=1, maxconn=2, timeout=1)
+    real = db._conn_is_broken
+
+    def broken_check_then_shutdown(conn):
+        result = real(conn)
+        db.shutdown_pool()
+        return result
+
+    monkeypatch.setattr(db, "_conn_is_broken", broken_check_then_shutdown)
+    with pytest.raises(ValueError, match="real error"):
+        with db.get_db_cursor() as cur:
+            conn = cur.conn
+            raise ValueError("real error")
+    assert conn.closed
+
+
+def test_checkout_after_shutdown_of_captured_pool_fails_cleanly(fake_connect):
+    db.init_pool(minconn=1, maxconn=1, timeout=1)
+    pool = db._pool
+    db.shutdown_pool()
+    with pytest.raises(psycopg2.pool.PoolError):
+        pool.getconn()
+    assert pool._sem._value == 1  # slot not leaked

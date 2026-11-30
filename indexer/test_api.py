@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from indexer import api, db
+from indexer.test_db_pool import FakeConn
 
 
 def _patch_cursor(monkeypatch, exc=None, cursor=None):
@@ -92,18 +93,21 @@ def test_missing_address_returns_404(monkeypatch, client):
     assert "1NoSuchAddress" in r.json()["detail"]
 
 
+def _assert_api_session(kwargs):
+    assert kwargs["application_name"] == "btcq-api"
+    opts = kwargs["options"]
+    assert f"statement_timeout={api.config.API_STATEMENT_TIMEOUT_MS}" in opts
+    assert "idle_in_transaction_session_timeout=" in opts
+    assert "default_transaction_read_only=on" in opts
+
+
 def test_lifespan_creates_api_pool_with_session_limits(monkeypatch):
     created = []
 
-    class Conn:
-        closed = 0
-
-        def close(self):
-            self.closed = 1
-
     def connect(*a, **kwargs):
-        created.append(kwargs)
-        return Conn()
+        conn = FakeConn(kwargs)
+        created.append(conn)
+        return conn
 
     monkeypatch.setattr(psycopg2, "connect", connect)
     db.shutdown_pool()
@@ -112,18 +116,17 @@ def test_lifespan_creates_api_pool_with_session_limits(monkeypatch):
             assert db._pool is not None
             assert db._pool.maxconn == api.config.API_DB_POOL_MAX
             assert db._pool.timeout == api.config.API_DB_POOL_TIMEOUT
+            # Startup opens exactly API_DB_POOL_MIN connections (may be 0).
+            assert len(created) == api.config.API_DB_POOL_MIN
+            # Check out a connection so there is always one to inspect.
+            with db.get_db_cursor() as cur:
+                _assert_api_session(cur.conn.kwargs)
         assert db._pool is None  # closed on shutdown
     finally:
         db.shutdown_pool()
         db._settings.clear()
         db._settings.update(db._DEFAULT_SETTINGS)
-    kwargs = created[0]
-    assert kwargs["application_name"] == "btcq-api"
-    opts = kwargs["options"]
-    assert f"statement_timeout={api.config.API_STATEMENT_TIMEOUT_MS}" in opts
-    assert "idle_in_transaction_session_timeout=" in opts
-    assert "default_transaction_read_only=on" in opts
-    assert len(created) == api.config.API_DB_POOL_MIN
+    assert all(c.closed for c in created)
 
 
 def test_lazy_pool_in_api_process_uses_api_settings():
@@ -131,20 +134,13 @@ def test_lazy_pool_in_api_process_uses_api_settings():
     pool must still get the API settings, not the indexer's defaults."""
     code = (
         "import psycopg2\n"
-        "seen = []\n"
-        "class Conn:\n"
-        "    closed = 0\n"
-        "    def close(self): self.closed = 1\n"
-        "def connect(*a, **k):\n"
-        "    seen.append(k)\n"
-        "    return Conn()\n"
-        "psycopg2.connect = connect\n"
+        "from indexer.test_db_pool import FakeConn\n"
+        "psycopg2.connect = lambda *a, **k: FakeConn(k)\n"
         "from indexer import api, db\n"
-        "pool = db._create_pool()\n"
-        "assert pool.maxconn == api.config.API_DB_POOL_MAX, pool.maxconn\n"
-        "assert seen[0]['application_name'] == 'btcq-api', seen[0]\n"
-        "assert 'statement_timeout=' in seen[0]['options'], seen[0]\n"
-        "assert 'default_transaction_read_only=on' in seen[0]['options']\n"
+        "from indexer.test_api import _assert_api_session\n"
+        "with db.get_db_cursor() as cur:\n"
+        "    _assert_api_session(cur.conn.kwargs)\n"
+        "assert db._pool.maxconn == api.config.API_DB_POOL_MAX, db._pool.maxconn\n"
     )
     root = Path(__file__).resolve().parent.parent
     subprocess.run([sys.executable, "-c", code], cwd=root, check=True)
