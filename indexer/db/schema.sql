@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS utxos (
 -- Index on created_block for /latest/utxos and the per-block address count in
 -- /stats/overview.
 -- CREATE INDEX IF NOT EXISTS utxos_created_block_idx ON utxos (created_block DESC);
--- /latest/utxos?spent=true (empty while the indexer deletes spent outputs).
+-- The API's startup check for rows marked spent by the pre-2025-11 indexer.
+-- Empty otherwise (spent outputs are deleted in every mode).
 -- CREATE INDEX IF NOT EXISTS utxos_spent_created_block_idx ON utxos (created_block DESC) WHERE spent;
 --
 -- These utxos indexes are deliberately NOT created here: extra indexes slow the

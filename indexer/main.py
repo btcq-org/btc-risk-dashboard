@@ -450,8 +450,11 @@ def insert_block_log(cur, block_rows):
 # than by schema.sql. (name, columns):
 #   utxos_address_idx:        /search, /address (WHERE address = ?)
 #   utxos_created_block_idx:  /latest/utxos, /stats/overview (by created_block)
-#   utxos_spent_created_block_idx: /latest/utxos?spent=true (partial; empty
-#                             while spent outputs are deleted)
+#   utxos_spent_created_block_idx: partial (WHERE spent): the API's startup
+#                             check for rows marked spent by the pre-2025-11
+#                             indexer. Empty otherwise (spent outputs are
+#                             deleted in every mode), so free to maintain,
+#                             but building it reads all of utxos once.
 DEFERRED_UTXO_INDEXES = (
     ("utxos_address_idx", "(address)"),
     ("utxos_created_block_idx", "(created_block DESC)"),
@@ -1264,6 +1267,9 @@ def main():
             db.shutdown_pool()
             return
 
+        # IS_UTXO: bootstrap utxos from the UTXO dump file and exit. It does not
+        # select what is stored: block processing deletes spent outputs from
+        # utxos whatever IS_UTXO is set to.
         if IS_UTXO:
             print("UTXO mode enabled - skipping historical block processing")
             read_utxo(height=923867)

@@ -41,11 +41,55 @@ db.configure(**API_POOL_SETTINGS)
 
 # Fail at startup on limits that would make every affected request fail
 # (a negative cap becomes LIMIT -1, which Postgres rejects) or report nothing.
-for _name in ("API_COUNT_CAP", "API_UTXO_COUNT_CAP"):
+for _name in ("API_COUNT_CAP", "API_UTXO_COUNT_CAP", "API_UTXO_SUM_CAP"):
     if getattr(config, _name) < 1:
         raise ValueError(f"{_name} must be at least 1, got {getattr(config, _name)}")
 if config.API_MAX_OFFSET < 0:
     raise ValueError(f"API_MAX_OFFSET must be >= 0, got {config.API_MAX_OFFSET}")
+
+# Script types whose output script holds the public key itself (P2PK: the key;
+# P2MS: every key; P2TR: the tweaked key), so the key is on-chain from the
+# moment the output exists, whether or not the address has ever spent.
+PUBKEY_IN_SCRIPT_TYPES = frozenset({"P2PK", "P2MS", "P2TR"})
+
+# True when utxos still holds rows marked spent. The indexer has deleted spent
+# outputs since dedad9e (2025-11-11); before that it marked them spent = true,
+# so a database indexed earlier may still hold such rows. Set once per worker
+# at startup (lifespan; it stays False with `--lifespan off`). When True, the
+# endpoints that read utxos filter on spent, at the cost of /address's
+# index-only count.
+LEGACY_SPENT_ROWS = False
+
+
+def detect_legacy_spent_rows() -> bool:
+    """Whether utxos holds any row marked spent.
+
+    Only checked through utxos_spent_created_block_idx, which holds exactly
+    those rows, so the check reads at most one index entry. Without a valid
+    index the same query would read the whole of utxos when there are none,
+    so it isn't run and the answer is False (logged).
+    """
+    with db.get_db_cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("""
+            SELECT EXISTS (
+                SELECT 1 FROM pg_index
+                WHERE indexrelid = to_regclass('utxos_spent_created_block_idx')
+                  AND indisvalid
+            ) AS has_index
+        """)
+        if not cur.fetchone()["has_index"]:
+            logger.warning(
+                "utxos_spent_created_block_idx is missing or invalid: not checking"
+                " utxos for rows marked spent (run `python -m"
+                " indexer.cmd.migrate_indexes`)"
+            )
+            return False
+        # Same order as the index, so the plan is a one-entry index scan.
+        cur.execute(
+            "SELECT 1 AS present FROM utxos WHERE spent"
+            " ORDER BY created_block DESC LIMIT 1"
+        )
+        return cur.fetchone() is not None
 
 
 @asynccontextmanager
@@ -59,6 +103,17 @@ async def lifespan(app: FastAPI):
     # event loop with no timeout at all (unbounded latency instead of load
     # shedding), and that limiter is shared by all sync code in the process.
     db.init_pool(**API_POOL_SETTINGS)
+    global LEGACY_SPENT_ROWS
+    try:
+        LEGACY_SPENT_ROWS = detect_legacy_spent_rows()
+    except Exception:
+        # Not fatal: the API still serves, as if no rows were marked spent.
+        logger.warning("could not check utxos for rows marked spent", exc_info=True)
+    if LEGACY_SPENT_ROWS:
+        logger.warning(
+            "utxos holds rows marked spent (indexed before spent outputs were"
+            " deleted): /address and /latest/utxos filter them out"
+        )
     try:
         yield
     finally:
@@ -149,10 +204,16 @@ app.add_middleware(CacheHeadersMiddleware)
 app.add_middleware(RateLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Allows all origins
-    allow_credentials=True,
-    allow_methods=["*"],  # Allows all methods
-    allow_headers=["*"],  # Allows all headers
+    # API_CORS_ORIGINS: "*" (default) or a list of origins, which are echoed
+    # back only when they match. No credentials: the API uses no cookies or
+    # auth, and "*" with credentials would make Starlette echo any Origin
+    # with Access-Control-Allow-Credentials: true.
+    allow_origins=config.API_CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "OPTIONS"],
+    # Only non-safelisted request header the API reads: If-None-Match, for
+    # ETag revalidation (CacheHeadersMiddleware answers a match with a 304).
+    allow_headers=["If-None-Match"],
 )
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 
@@ -439,22 +500,6 @@ def address_stats():
 def search(q: str = Query(..., min_length=1)):
     results = []
     with db.get_db_cursor(cursor_factory=RealDictCursor) as cur:
-        # Get global stats for risk score calculation from address_global_stats
-        cur.execute("""
-            SELECT biggest_balance
-            FROM address_global_stats
-            WHERE id = 1
-        """)
-        global_stats = cur.fetchone()
-        max_balance_sat = (
-            global_stats["biggest_balance"]
-            if global_stats and global_stats["biggest_balance"]
-            else 0
-        )
-
-        # Set newest block as constant for age score calculation
-        newest_block = 940000
-
         # Search for address: primary-key lookup on address_status.
         cur.execute(
             """
@@ -470,7 +515,30 @@ def search(q: str = Query(..., min_length=1)):
         """,
             (q,),
         )
-        for row in cur.fetchall():
+        address_rows = cur.fetchall()
+        if address_rows:
+            # Risk-score inputs, read live in one statement (only when an
+            # address matched; txid searches don't need them):
+            #   newest_block: latest indexed height, a top-1 read on
+            #     block_log_height_idx.
+            #   max_balance_sat: largest current balance, a top-1 read on
+            #     address_status_balance_idx. Never NULL here: the address
+            #     just matched a row of address_status, and rows are never
+            #     deleted. address_global_stats is not read: only the separate
+            #     indexer/address.py job writes it (stale while the indexer
+            #     syncs) and creates it (missing until that job has run).
+            cur.execute("""
+                SELECT
+                    (SELECT block_height FROM block_log
+                     ORDER BY block_height DESC LIMIT 1) AS newest_block,
+                    (SELECT balance_sat FROM address_status
+                     ORDER BY balance_sat DESC LIMIT 1) AS max_balance_sat
+            """)
+            risk_inputs = cur.fetchone() or {}
+            newest_block = risk_inputs.get("newest_block") or 0
+            max_balance_sat = risk_inputs.get("max_balance_sat") or 0
+
+        for row in address_rows:
             row["source"] = "address_status"
 
             # UTXO count, counted up to API_UTXO_COUNT_CAP on utxos_address_idx
@@ -497,10 +565,14 @@ def search(q: str = Query(..., min_length=1)):
             else:
                 balance_score = 0.0
 
-            # Age score: based on address block relative to newest block
-            # Formula: (address_block / newest_block) * 10
-            age_score = (1 - (address_block / newest_block)) * 10.0
-            age_score = max(0.0, min(10.0, age_score))  # Clamp between 0 and 10
+            # Age score: based on address block relative to the latest indexed
+            # block. Formula: (1 - address_block / newest_block) * 10.
+            # 0 when nothing has been indexed yet.
+            if newest_block > 0:
+                age_score = (1 - (address_block / newest_block)) * 10.0
+                age_score = max(0.0, min(10.0, age_score))  # Clamp to 0..10
+            else:
+                age_score = 0.0
 
             # Combined risk score: average of balance and age (0-10)
             risk_score = (balance_score + age_score) / 2.0
@@ -539,31 +611,27 @@ def latest_utxos(
     ),
 ):
     """Return the most recent UTXOs created.
-    Optionally filter by spent status.
     Ordered by created_block (most recently created first), then txid, vout.
     Walks utxos_created_block_idx backwards from the newest block.
-    """
-    if config.IS_UTXO:
-        # UTXO mode deletes spent outputs from utxos, so no row is ever spent:
-        # spent=true can only be empty, and spent=false matches every row.
-        if spent:
-            return {"results": []}
-        spent = None
 
-    # spent=true walks the partial index utxos_spent_created_block_idx
-    # (created_block DESC) WHERE spent, so it stays cheap even though the
-    # indexer currently deletes spent outputs in every mode and the result is
-    # empty; without it the query would read every output. spent=false and no
-    # filter walk utxos_created_block_idx.
+    ``spent``: the indexer deletes spent outputs from utxos in every mode
+    (IS_UTXO only selects bootstrapping from a UTXO dump), so no row is ever
+    spent. spent=true is therefore always empty and is answered without a
+    query; spent=false is the same as no filter. Only a database still holding
+    rows marked spent by the pre-2025-11 indexer (LEGACY_SPENT_ROWS) filters:
+    spent=true walks utxos_spent_created_block_idx, spent=false skips them.
+    """
+    where_sql = ""
+    if LEGACY_SPENT_ROWS:
+        if spent is not None:
+            where_sql = "WHERE spent" if spent else "WHERE NOT spent"
+    elif spent:
+        return {"results": []}
+
     # created_block_timestamp is the same for every output of a block, so it
     # can't break ties within created_block. (txid, vout) is the primary key,
     # so it makes the order total and the LIMIT cut repeatable; sorting one
     # block's outputs on top of the index order is cheap (incremental sort).
-    where_sql = ""
-    params = []
-    if spent is not None:
-        where_sql = "WHERE spent = %s"
-        params.append(spent)
     with db.get_db_cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(
             f"""
@@ -573,7 +641,7 @@ def latest_utxos(
             ORDER BY created_block DESC, txid, vout
             LIMIT %s
         """,
-            params + [limit],
+            (limit,),
         )
         rows = cur.fetchall()
     return {"results": rows}
@@ -630,35 +698,137 @@ def latest_addresses(limit: int = Query(150, ge=1, le=1000)):
 # The 404 is cached for API_CACHE_TTL_NEGATIVE seconds.
 @cached("lookup", normalize=normalize_q, cache_not_found=True)
 def address_utxo_stats(q: str = Query(..., min_length=1)):
+    """Quantum-exposure stats for one address.
+
+    ``pubkey_exposed``: the address's public key is on-chain. True when its
+    script type puts the key in the output script (P2PK, P2MS, P2TR) or when
+    it has spent before (``reused`` in address_status); null when neither is
+    known (no address_status row, and a script type that hides the key).
+    ``at_risk`` = ``pubkey_exposed`` and ``unspent_value_sat > 0``: false
+    without funds, null when ``pubkey_exposed`` is null.
+
+    The indexer deletes spent outputs from utxos in every mode, so only
+    unspent outputs are counted: ``total_utxos`` == ``unspent_utxos`` and
+    ``total_value_sat`` == ``unspent_value_sat``. ``spent_utxos`` and
+    ``spent_value_sat`` are null and ``spent_history_available`` is false.
+
+    ``unspent_utxos`` is counted up to API_UTXO_COUNT_CAP on utxos_address_idx;
+    at the cap it is a lower bound and ``utxo_count_capped`` is true.
+    ``unspent_value_source`` says where ``unspent_value_sat`` comes from:
+      - ``utxos``: the exact sum (fewer than API_UTXO_SUM_CAP outputs);
+      - ``address_status``: address_status.balance_sat, the indexer's running
+        total (more outputs than that, and a positive balance_sat);
+      - ``utxos_lower_bound``: the sum of the first API_UTXO_SUM_CAP outputs
+        (more outputs, and no usable balance_sat: no address_status row, or a
+        balance_sat <= 0, which happens when an output spent after an IS_UTXO
+        bootstrap created the row before indexer/address.py filled it).
+
+    All reads come from one snapshot. 404 only when the address is in
+    neither address_status nor utxos.
     """
-    For the given address, return UTXO stats: total_utxos, spent_utxos, unspent_utxos, spent_value_sat, unspent_value_sat, total_value_sat.
-    Only returns data for addresses having at least 2 UTXOs with both spent AND unspent present.
-    """
+    # Rows marked spent by the pre-2025-11 indexer (see LEGACY_SPENT_ROWS).
+    # The filter costs the count its index-only scan, so only when needed.
+    unspent_sql = " AND NOT spent" if LEGACY_SPENT_ROWS else ""
+    count_cap = config.API_UTXO_COUNT_CAP
+    sum_cap = min(config.API_UTXO_SUM_CAP, count_cap)
     with db.get_db_cursor(cursor_factory=RealDictCursor) as cur:
+        # One snapshot for every read below. Under READ COMMITTED each
+        # statement sees its own, so a block committed in between could pair
+        # the address_status row of one chain state with the outputs of the
+        # next. (The connection is idle at checkout, so this is the first
+        # statement of the transaction, as SET TRANSACTION requires.)
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+
+        # Primary-key lookup.
         cur.execute(
             """
-            SELECT
-              address,
-              COUNT(*) AS total_utxos,
-              COUNT(*) FILTER (WHERE spent) AS spent_utxos,
-              COUNT(*) FILTER (WHERE NOT spent) AS unspent_utxos,
-              SUM(value_sat) FILTER (WHERE spent) AS spent_value_sat,
-              SUM(value_sat) FILTER (WHERE NOT spent) AS unspent_value_sat,
-              SUM(value_sat) AS total_value_sat
-            FROM utxos
+            SELECT script_pub_type, reused, created_block, balance_sat
+            FROM address_status
             WHERE address = %s
-            GROUP BY address
-            HAVING COUNT(*) >= 2
-               AND COUNT(*) FILTER (WHERE spent) >= 1
-               AND COUNT(*) FILTER (WHERE NOT spent) >= 1
-            LIMIT 1;
         """,
             (q,),
         )
+        status = cur.fetchone()
+
+        # Unspent outputs, counted up to the cap on utxos_address_idx: the
+        # same index-only count as /search, so no table reads.
+        cur.execute(
+            f"""
+            SELECT COUNT(*)::bigint AS unspent_utxos
+            FROM (SELECT 1 FROM utxos WHERE address = %s{unspent_sql} LIMIT %s) t
+        """,
+            (q, count_cap),
+        )
         row = cur.fetchone()
-        if row:
-            return row
-        else:
+        unspent_utxos = int(row["unspent_utxos"]) if row else 0
+        capped = unspent_utxos >= count_cap
+
+        if status is None and unspent_utxos == 0:
             raise HTTPException(
                 status_code=404, detail=f"No stats found for address: {q}"
             )
+
+        script_type = status["script_pub_type"] if status else None
+        if unspent_utxos == 0:
+            unspent_value_sat, value_source = 0, "utxos"
+        elif (
+            unspent_utxos >= sum_cap
+            and status is not None
+            and int(status["balance_sat"]) > 0
+        ):
+            # The sum would read a table row per output (up to sum_cap random
+            # reads, more for the exact total). balance_sat is the indexer's
+            # running total of the same unspent outputs, so use it instead.
+            unspent_value_sat = int(status["balance_sat"])
+            value_source = "address_status"
+        else:
+            # Exact under sum_cap (every output is read); otherwise a lower
+            # bound, used only when balance_sat can't be trusted (see above).
+            cur.execute(
+                f"""
+                SELECT
+                    COALESCE(SUM(value_sat), 0)::bigint AS unspent_value_sat,
+                    MAX(script_pub_type) AS script_pub_type
+                FROM (
+                    SELECT value_sat, script_pub_type FROM utxos
+                    WHERE address = %s{unspent_sql} LIMIT %s
+                ) t
+            """,
+                (q, sum_cap),
+            )
+            row = cur.fetchone() or {}
+            unspent_value_sat = int(row.get("unspent_value_sat") or 0)
+            value_source = "utxos" if unspent_utxos < sum_cap else "utxos_lower_bound"
+            # No address_status row: take the script type from the outputs.
+            script_type = script_type or row.get("script_pub_type")
+
+    reused = status["reused"] if status is not None else None
+    if script_type in PUBKEY_IN_SCRIPT_TYPES or reused:
+        pubkey_exposed = True
+    elif reused is None:
+        pubkey_exposed = None
+    else:
+        pubkey_exposed = False
+    if unspent_value_sat <= 0:
+        at_risk = False
+    else:
+        at_risk = pubkey_exposed
+
+    return {
+        "address": q,
+        "script_pub_type": script_type,
+        "created_block": status["created_block"] if status else None,
+        "balance_sat": status["balance_sat"] if status else None,
+        "reused": reused,
+        "pubkey_exposed": pubkey_exposed,
+        "at_risk": at_risk,
+        "total_utxos": unspent_utxos,
+        "unspent_utxos": unspent_utxos,
+        "utxo_count_capped": capped,
+        "unspent_value_sat": unspent_value_sat,
+        "unspent_value_source": value_source,
+        "total_value_sat": unspent_value_sat,
+        "spent_utxos": None,
+        "spent_value_sat": None,
+        "spent_history_available": False,
+    }

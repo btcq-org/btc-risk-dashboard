@@ -70,9 +70,14 @@ def fake(monkeypatch):
 # --------------------------------------------------------------------------
 
 
-def test_utxo_mode_spent_true_returns_empty_without_sql(monkeypatch, fake, client):
-    monkeypatch.setattr(api.config, "IS_UTXO", True)
-    cur = fake()
+# Spent outputs are deleted in every mode; IS_UTXO only selects bootstrapping
+# from a UTXO dump, so it must not change the answer.
+
+
+@pytest.mark.parametrize("is_utxo", [True, False])
+def test_spent_true_returns_empty_without_sql(monkeypatch, fake, client, is_utxo):
+    monkeypatch.setattr(api.config, "IS_UTXO", is_utxo)
+    cur = fake({r"FROM utxos": [{"txid": "a", "vout": 0}]})
     r = client.get("/latest/utxos", params={"spent": "true"})
     assert r.status_code == 200
     assert r.json() == {"results": []}
@@ -80,24 +85,39 @@ def test_utxo_mode_spent_true_returns_empty_without_sql(monkeypatch, fake, clien
     assert fake.holder["opened"] == 0  # no connection taken from the pool
 
 
-def test_utxo_mode_spent_false_drops_the_filter(monkeypatch, fake, client):
-    monkeypatch.setattr(api.config, "IS_UTXO", True)
+@pytest.mark.parametrize("is_utxo", [True, False])
+@pytest.mark.parametrize("spent", ["false", None])
+def test_spent_false_or_unset_has_no_spent_filter(
+    monkeypatch, fake, client, is_utxo, spent
+):
+    monkeypatch.setattr(api.config, "IS_UTXO", is_utxo)
     cur = fake({r"FROM utxos": [{"txid": "a", "vout": 0}]})
-    r = client.get("/latest/utxos", params={"spent": "false", "limit": 5})
+    params = {"limit": 5} if spent is None else {"spent": spent, "limit": 5}
+    r = client.get("/latest/utxos", params=params)
     assert r.json() == {"results": [{"txid": "a", "vout": 0}]}
     ((sql, params),) = cur.executed
     assert "spent" not in sql
     assert "ORDER BY created_block DESC, txid, vout" in sql
-    assert params == [5]
+    assert params == (5,)
 
 
-def test_txo_mode_keeps_the_spent_filter(monkeypatch, fake, client):
-    monkeypatch.setattr(api.config, "IS_UTXO", False)
-    cur = fake()
-    client.get("/latest/utxos", params={"spent": "true", "limit": 7})
-    ((sql, params),) = cur.executed
-    assert "WHERE spent = %s" in sql
-    assert params == [True, 7]
+@pytest.mark.parametrize(
+    "spent,where",
+    [("true", "WHERE spent"), ("false", "WHERE NOT spent"), (None, None)],
+)
+def test_legacy_spent_rows_are_filtered(monkeypatch, fake, client, spent, where):
+    """A database indexed before spent outputs were deleted still holds rows
+    marked spent; then the filter must really filter."""
+    monkeypatch.setattr(api, "LEGACY_SPENT_ROWS", True)
+    cur = fake({r"FROM utxos": [{"txid": "a", "vout": 0}]})
+    params = {"limit": 5} if spent is None else {"spent": spent, "limit": 5}
+    r = client.get("/latest/utxos", params=params)
+    assert r.json() == {"results": [{"txid": "a", "vout": 0}]}
+    ((sql, _),) = cur.executed
+    if where is None:
+        assert "spent" not in sql
+    else:
+        assert f"FROM utxos {where} ORDER BY created_block DESC" in sql
 
 
 def test_latest_addresses_orders_by_created_block(fake, client):
@@ -213,10 +233,20 @@ ADDRESS_ROW = {
 }
 
 
-def _search(fake, client, utxo_count):
+RISK_INPUTS_SQL = (
+    "SELECT (SELECT block_height FROM block_log ORDER BY block_height DESC"
+    " LIMIT 1) AS newest_block, (SELECT balance_sat FROM address_status"
+    " ORDER BY balance_sat DESC LIMIT 1) AS max_balance_sat"
+)
+
+
+def _search(fake, client, utxo_count=1, newest_block=2000, max_balance_sat=100):
     cur = fake(
         {
-            r"FROM address_global_stats": [{"biggest_balance": 100}],
+            # Must come before the address_status pattern, which it also matches.
+            r"AS newest_block": [
+                {"newest_block": newest_block, "max_balance_sat": max_balance_sat}
+            ],
             r"FROM \(SELECT 1 FROM utxos": [{"utxo_count": utxo_count}],
             r"FROM address_status": [ADDRESS_ROW],
         }
@@ -254,11 +284,292 @@ def test_search_utxo_count_below_cap(monkeypatch, fake, client):
     assert row["utxo_count_capped"] is False
 
 
-def test_search_unknown_address_skips_utxo_count(fake, client):
-    cur = fake({r"FROM address_global_stats": [{"biggest_balance": 100}]})
+def test_search_unknown_address_skips_utxo_count_and_risk_inputs(fake, client):
+    cur = fake({r"AS newest_block": [{"newest_block": 1, "max_balance_sat": 1}]})
     r = client.get("/search", params={"q": "deadbeef"})
     assert r.json() == {"results": []}
     assert not any("SELECT 1 FROM utxos" in s for s in cur.sql())
+    assert not any("newest_block" in s for s in cur.sql())
+
+
+# ADDRESS_ROW: created_block 1000, balance_sat 10.
+
+
+@pytest.mark.parametrize(
+    "newest_block,age_score",
+    [(2000, 5.0), (4000, 7.5), (1000, 0.0), (940000, 9.99), (2_000_000, 10.0)],
+)
+def test_search_age_score_uses_latest_indexed_height(
+    fake, client, newest_block, age_score
+):
+    cur, (row,) = _search(fake, client, newest_block=newest_block)
+    assert row["age_risk_score"] == age_score
+    # One statement reads both live inputs.
+    assert cur.sql().count(RISK_INPUTS_SQL) == 1
+
+
+@pytest.mark.parametrize("newest_block", [None, 0])
+def test_search_age_score_is_zero_with_empty_block_log(fake, client, newest_block):
+    _, (row,) = _search(fake, client, newest_block=newest_block)
+    assert row["age_risk_score"] == 0
+    assert row["risk_score"] == round(row["balance_risk_score"] / 2, 2)
+
+
+def test_search_balance_score_uses_live_max(fake, client):
+    cur, (row,) = _search(fake, client, max_balance_sat=40)
+    assert row["balance_risk_score"] == 2.5  # 10 / 40 * 10
+    # The batch job's stale (and possibly missing) table is never read.
+    assert not any("address_global_stats" in s for s in cur.sql())
+
+
+# --------------------------------------------------------------------------
+# /address
+# --------------------------------------------------------------------------
+
+STATUS_ROW = {
+    "script_pub_type": "P2PKH",
+    "reused": True,
+    "created_block": 1000,
+    "balance_sat": 5000,
+}
+
+COUNT_SQL = (
+    "SELECT COUNT(*)::bigint AS unspent_utxos FROM (SELECT 1 FROM utxos"
+    " WHERE address = %s LIMIT %s) t"
+)
+SUM_SQL = (
+    "SELECT COALESCE(SUM(value_sat), 0)::bigint AS unspent_value_sat,"
+    " MAX(script_pub_type) AS script_pub_type FROM ( SELECT value_sat,"
+    " script_pub_type FROM utxos WHERE address = %s LIMIT %s ) t"
+)
+
+
+def _address(
+    fake,
+    client,
+    status,
+    unspent_utxos,
+    unspent_value_sat,
+    q="1Addr",
+    utxo_script_type="P2PKH",
+):
+    cur = fake(
+        {
+            r"AS unspent_utxos": [{"unspent_utxos": unspent_utxos}],
+            r"AS unspent_value_sat": [
+                {
+                    "unspent_value_sat": unspent_value_sat,
+                    "script_pub_type": utxo_script_type,
+                }
+            ],
+            r"FROM address_status WHERE address = %s": [status] if status else [],
+        }
+    )
+    return cur, client.get("/address", params={"q": q})
+
+
+@pytest.fixture
+def caps(monkeypatch):
+    def set_caps(count, sum_):
+        monkeypatch.setattr(api.config, "API_UTXO_COUNT_CAP", count)
+        monkeypatch.setattr(api.config, "API_UTXO_SUM_CAP", sum_)
+
+    set_caps(1000, 100)
+    return set_caps
+
+
+def test_address_reused_with_balance_is_at_risk(caps, fake, client):
+    cur, r = _address(fake, client, STATUS_ROW, 3, 5000)
+    assert r.status_code == 200
+    assert r.json() == {
+        "address": "1Addr",
+        "script_pub_type": "P2PKH",
+        "created_block": 1000,
+        "balance_sat": 5000,
+        "reused": True,
+        "pubkey_exposed": True,
+        "at_risk": True,
+        "total_utxos": 3,
+        "unspent_utxos": 3,
+        "utxo_count_capped": False,
+        "unspent_value_sat": 5000,
+        "unspent_value_source": "utxos",
+        "total_value_sat": 5000,
+        "spent_utxos": None,
+        "spent_value_sat": None,
+        "spent_history_available": False,
+    }
+    assert cur.executed == [
+        ("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", None),
+        (
+            "SELECT script_pub_type, reused, created_block, balance_sat"
+            " FROM address_status WHERE address = %s",
+            ("1Addr",),
+        ),
+        (COUNT_SQL, ("1Addr", 1000)),
+        (SUM_SQL, ("1Addr", 100)),
+    ]
+
+
+def test_address_not_reused_is_not_at_risk(fake, client):
+    _, r = _address(fake, client, dict(STATUS_ROW, reused=False), 2, 5000)
+    body = r.json()
+    assert r.status_code == 200
+    assert body["reused"] is False
+    assert body["pubkey_exposed"] is False
+    assert body["at_risk"] is False
+
+
+@pytest.mark.parametrize("script_type", ["P2PK", "P2MS", "P2TR"])
+def test_address_with_key_in_script_is_at_risk_without_reuse(fake, client, script_type):
+    status = dict(STATUS_ROW, reused=False, script_pub_type=script_type)
+    _, r = _address(fake, client, status, 1, 5_000_000_000)
+    body = r.json()
+    assert body["reused"] is False
+    assert body["pubkey_exposed"] is True
+    assert body["at_risk"] is True
+
+
+def test_address_reused_but_empty_is_not_at_risk(fake, client):
+    cur, r = _address(fake, client, dict(STATUS_ROW, balance_sat=0), 0, 999)
+    body = r.json()
+    assert r.status_code == 200  # known address: no 404
+    assert body["pubkey_exposed"] is True
+    assert body["at_risk"] is False
+    assert body["unspent_utxos"] == body["total_utxos"] == 0
+    assert body["unspent_value_sat"] == 0
+    assert not any("SUM(" in s for s in cur.sql())  # nothing to sum
+
+
+def test_address_only_in_utxos_has_unknown_reuse(fake, client):
+    _, r = _address(fake, client, None, 2, 700)
+    body = r.json()
+    assert r.status_code == 200
+    assert body["reused"] is None
+    assert body["script_pub_type"] == "P2PKH"  # from the outputs
+    assert body["pubkey_exposed"] is None
+    assert body["at_risk"] is None
+    assert body["unspent_value_sat"] == body["total_value_sat"] == 700
+
+
+def test_address_only_in_utxos_with_key_in_script_is_at_risk(fake, client):
+    _, r = _address(fake, client, None, 2, 700, utxo_script_type="P2PK")
+    body = r.json()
+    assert body["reused"] is None
+    assert body["pubkey_exposed"] is True
+    assert body["at_risk"] is True
+
+
+def test_address_unknown_is_404(fake, client):
+    _, r = _address(fake, client, None, 0, 0, q="1Nope")
+    assert r.status_code == 404
+    assert r.json() == {"detail": "No stats found for address: 1Nope"}
+
+
+@pytest.mark.parametrize("count,capped", [(100, False), (1000, True)])
+def test_address_many_outputs_use_balance_sat(caps, fake, client, count, capped):
+    # At or past the sum cap: no sum over the outputs (a table read each).
+    cur, r = _address(fake, client, STATUS_ROW, count, 42)
+    body = r.json()
+    assert body["unspent_utxos"] == count
+    assert body["utxo_count_capped"] is capped
+    assert body["unspent_value_sat"] == body["total_value_sat"] == 5000
+    assert body["unspent_value_source"] == "address_status"
+    assert body["at_risk"] is True
+    assert not any("SUM(" in s for s in cur.sql())
+
+
+@pytest.mark.parametrize("balance_sat", [0, -500_000_000])
+def test_address_many_outputs_with_bad_balance_sum_a_lower_bound(
+    caps, fake, client, balance_sat
+):
+    """A spend after an IS_UTXO bootstrap creates the address_status row with
+    a negative balance; it must not be reported, nor hide the risk."""
+    status = dict(STATUS_ROW, balance_sat=balance_sat)
+    cur, r = _address(fake, client, status, 1000, 7_000_000)
+    body = r.json()
+    assert body["unspent_value_sat"] == 7_000_000
+    assert body["unspent_value_source"] == "utxos_lower_bound"
+    assert body["at_risk"] is True
+    assert cur.executed[-1] == (SUM_SQL, ("1Addr", 100))
+
+
+def test_address_many_outputs_without_status_sum_a_lower_bound(caps, fake, client):
+    cur, r = _address(fake, client, None, 1000, 42)
+    body = r.json()
+    assert r.status_code == 200
+    assert body["utxo_count_capped"] is True
+    assert body["unspent_value_sat"] == 42
+    assert body["unspent_value_source"] == "utxos_lower_bound"
+
+
+def test_address_sum_cap_never_exceeds_count_cap(caps, fake, client):
+    caps(10, 50)
+    cur, r = _address(fake, client, dict(STATUS_ROW, balance_sat=-1), 10, 42)
+    body = r.json()
+    # Capped count: the sum over 10 outputs is a lower bound, not exact.
+    assert body["unspent_value_source"] == "utxos_lower_bound"
+    assert cur.executed[-1][1] == ("1Addr", 10)
+
+
+def test_address_legacy_spent_rows_are_not_counted(monkeypatch, fake, client):
+    monkeypatch.setattr(api, "LEGACY_SPENT_ROWS", True)
+    cur, r = _address(fake, client, STATUS_ROW, 3, 5000)
+    assert r.status_code == 200
+    utxo_sql = [s for s in cur.sql() if "FROM utxos" in s]
+    assert len(utxo_sql) == 2
+    assert all("WHERE address = %s AND NOT spent LIMIT %s" in s for s in utxo_sql)
+
+
+# --------------------------------------------------------------------------
+# Startup check for rows marked spent
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "has_index,spent_row,expected",
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_detect_legacy_spent_rows(fake, has_index, spent_row, expected):
+    cur = fake(
+        {
+            r"AS has_index": [{"has_index": has_index}],
+            r"FROM utxos WHERE spent": [{"present": 1}] if spent_row else [],
+        }
+    )
+    assert api.detect_legacy_spent_rows() is expected
+    if has_index:
+        assert cur.sql()[-1] == (
+            "SELECT 1 AS present FROM utxos WHERE spent"
+            " ORDER BY created_block DESC LIMIT 1"
+        )
+    else:
+        # Without the partial index the check would read all of utxos.
+        assert not any("FROM utxos" in s for s in cur.sql())
+
+
+@pytest.mark.parametrize("found", [True, False])
+def test_lifespan_sets_legacy_flag(monkeypatch, found):
+    monkeypatch.setattr(api, "LEGACY_SPENT_ROWS", None)
+    monkeypatch.setattr(api.db, "init_pool", lambda **kw: None)
+    monkeypatch.setattr(api.db, "shutdown_pool", lambda: None)
+    monkeypatch.setattr(api, "detect_legacy_spent_rows", lambda: found)
+    with TestClient(api.app):
+        assert api.LEGACY_SPENT_ROWS is found
+
+
+def test_lifespan_survives_a_failed_check(monkeypatch, caplog):
+    monkeypatch.setattr(api, "LEGACY_SPENT_ROWS", False)
+    monkeypatch.setattr(api.db, "init_pool", lambda **kw: None)
+    monkeypatch.setattr(api.db, "shutdown_pool", lambda: None)
+
+    def boom():
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(api, "detect_legacy_spent_rows", boom)
+    with caplog.at_level("WARNING"), TestClient(api.app):
+        assert api.LEGACY_SPENT_ROWS is False
+    assert "could not check utxos" in caplog.text
 
 
 # --------------------------------------------------------------------------
@@ -566,6 +877,7 @@ def test_migration_dry_run_takes_no_lock():
     [
         {"API_COUNT_CAP": "0"},
         {"API_UTXO_COUNT_CAP": "-1"},
+        {"API_UTXO_SUM_CAP": "0"},
         {"API_MAX_OFFSET": "-5"},
     ],
 )
