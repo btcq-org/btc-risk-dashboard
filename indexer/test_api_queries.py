@@ -331,6 +331,13 @@ def test_search_balance_score_uses_live_max(fake, client):
 # /address
 # --------------------------------------------------------------------------
 
+# The three standard addresses of one key hash (the generator point's
+# compressed key), and a P2SH address with no known key behind it.
+P2PKH = "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH"
+P2WPKH = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+P2SH_P2WPKH = "3JvL6Ymt8MVWiCNHC7oWU6nLeHNJKLZGLN"
+P2SH = "3P14159f73E4gFr7JterCCQh9QjiTjiZrG"
+
 STATUS_ROW = {
     "script_pub_type": "P2PKH",
     "reused": True,
@@ -338,6 +345,10 @@ STATUS_ROW = {
     "balance_sat": 5000,
 }
 
+STATUS_SQL = (
+    "SELECT address, script_pub_type, reused, created_block, balance_sat"
+    " FROM address_status WHERE address = ANY(%s)"
+)
 COUNT_SQL = (
     "SELECT COUNT(*)::bigint AS unspent_utxos FROM (SELECT 1 FROM utxos"
     " WHERE address = %s LIMIT %s) t"
@@ -359,11 +370,28 @@ def _address(
     read_sum=0,
     key_in_output=False,
     output_type="P2PKH",
-    any_row=False,
-    q="1Addr",
+    q=P2PKH,
+    others=None,
+    sibling_rows=(0, False),
+    rows_read=None,
+    spend_revealed_key=False,
 ):
+    """``status``: q's address_status row (without "address"), or None.
+    ``others``: {address: row} for the other addresses of q's key.
+    ``sibling_rows``: (rows_read, revealed) answered for any sibling's rows.
+    ``rows_read`` / ``spend_revealed_key``: the count while spent rows are
+    filtered (rows_read defaults to unspent_utxos)."""
+    statuses = [dict(status, address=q)] if status else []
+    statuses += [dict(r, address=a) for a, r in (others or {}).items()]
     cur = fake(
         {
+            r"AS rows_read, \(COUNT": [
+                {
+                    "rows_read": unspent_utxos if rows_read is None else rows_read,
+                    "unspent_utxos": unspent_utxos,
+                    "spend_revealed_key": spend_revealed_key,
+                }
+            ],
             r"AS unspent_utxos": [{"unspent_utxos": unspent_utxos}],
             r"AS key_in_output": [
                 {
@@ -372,8 +400,10 @@ def _address(
                     "script_pub_type": output_type,
                 }
             ],
-            r"AS known": [{"known": any_row}],
-            r"FROM address_status WHERE address = %s": [status] if status else [],
+            r"AS revealed": [
+                {"rows_read": sibling_rows[0], "revealed": sibling_rows[1]}
+            ],
+            r"FROM address_status WHERE address = ANY": statuses,
         }
     )
     return cur, client.get("/address", params={"q": q})
@@ -401,16 +431,38 @@ def facts(monkeypatch):
     return set_facts
 
 
+def test_key_hash_addresses():
+    from indexer.utils import key_hash_addresses
+
+    family = {"P2PKH": P2PKH, "P2WPKH": P2WPKH, "P2SH-P2WPKH": P2SH_P2WPKH}
+    assert key_hash_addresses(P2PKH) == family
+    assert key_hash_addresses(P2WPKH) == family
+    # A P2PK output is indexed under its key's P2PKH address.
+    from indexer.utils import address_from_vout
+
+    g = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+    assert address_from_vout({"scriptPubKey": {"hex": "21" + g + "ac"}}) == P2PKH
+    # Script hashes hide their keys; P2TR and junk have no key hash.
+    for other in (
+        P2SH_P2WPKH,
+        P2SH,
+        "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr",
+        "not an address",
+    ):
+        assert key_hash_addresses(other) is None
+
+
 def test_address_reused_with_balance_is_at_risk(caps, fake, client):
     cur, r = _address(fake, client, STATUS_ROW, 3, read_sum=5000)
     assert r.status_code == 200
     assert r.json() == {
-        "address": "1Addr",
+        "address": P2PKH,
         "script_pub_type": "P2PKH",
         "created_block": 1000,
         "balance_sat": 5000,
         "reused": True,
         "reuse_history_complete": True,
+        "same_key_addresses": sorted([P2WPKH, P2SH_P2WPKH]),
         "pubkey_exposed": True,
         "at_risk": True,
         "total_utxos": 3,
@@ -424,24 +476,24 @@ def test_address_reused_with_balance_is_at_risk(caps, fake, client):
         "spent_value_sat": None,
         "spent_history_available": False,
     }
+    # q's own evidence settles it: the other addresses' rows aren't read.
     assert cur.executed == [
         ("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", None),
-        (
-            "SELECT script_pub_type, reused, created_block, balance_sat"
-            " FROM address_status WHERE address = %s",
-            ("1Addr",),
-        ),
-        (COUNT_SQL, ("1Addr", 1000)),
-        (READ_SQL, (KEY_TYPES, "1Addr", 100)),
+        (STATUS_SQL, ([P2PKH, P2WPKH, P2SH_P2WPKH],)),
+        (COUNT_SQL, (P2PKH, 1000)),
+        (READ_SQL, (KEY_TYPES, P2PKH, 100)),
     ]
 
 
-def test_address_not_reused_is_not_at_risk(fake, client):
-    _, r = _address(fake, client, dict(STATUS_ROW, reused=False), 2, read_sum=5000)
+def test_address_not_reused_anywhere_is_not_at_risk(fake, client):
+    cur, r = _address(fake, client, dict(STATUS_ROW, reused=False), 2, read_sum=5000)
     body = r.json()
     assert body["reused"] is False
     assert body["pubkey_exposed"] is False
     assert body["at_risk"] is False
+    # The P2PKH sibling of q is q itself; with no rows marked spent, the
+    # other two siblings' rows can't hold evidence, so only statuses are read.
+    assert not any("AS revealed" in s for s in cur.sql())
 
 
 @pytest.mark.parametrize("script_type", ["P2PK", "P2MS", "P2TR"])
@@ -464,14 +516,82 @@ def test_p2pk_output_under_a_p2pkh_row_is_exposed(fake, client):
     assert body["at_risk"] is True
 
 
+def test_segwit_address_exposed_by_p2pk_output_of_the_same_key(fake, client):
+    """A P2PK output (indexed under the key's P2PKH address) publishes the key
+    that also controls the P2WPKH address."""
+    status = dict(STATUS_ROW, reused=False, script_pub_type="P2WPKH")
+    cur, r = _address(
+        fake, client, status, 1, read_sum=900, q=P2WPKH, sibling_rows=(1, True)
+    )
+    body = r.json()
+    assert body["pubkey_exposed"] is True
+    assert body["at_risk"] is True
+    revealed = [(s, p) for s, p in cur.executed if "AS revealed" in s]
+    assert [p[1] for _, p in revealed] == [P2PKH]  # rows matter only there
+
+
+@pytest.mark.parametrize("sibling", [P2PKH, P2SH_P2WPKH])
+def test_address_exposed_by_a_spend_of_the_same_key(fake, client, sibling):
+    status = dict(STATUS_ROW, reused=False, script_pub_type="P2WPKH")
+    others = {sibling: dict(STATUS_ROW, reused=True, script_pub_type="P2SH")}
+    _, r = _address(fake, client, status, 1, read_sum=900, q=P2WPKH, others=others)
+    assert r.json()["pubkey_exposed"] is True
+    assert r.json()["at_risk"] is True
+
+
+def test_unread_sibling_outputs_leave_exposure_unknown(caps, fake, client):
+    status = dict(STATUS_ROW, reused=False, script_pub_type="P2WPKH")
+    _, r = _address(
+        fake, client, status, 1, read_sum=900, q=P2WPKH, sibling_rows=(100, False)
+    )
+    assert r.json()["pubkey_exposed"] is None
+    assert r.json()["at_risk"] is None
+
+
+def test_legacy_spent_row_is_evidence_of_exposure(facts, fake, client):
+    """A row the old indexer marked spent proves the key was revealed (the
+    backfill wrote reused=false), but its value stays out of the balance."""
+    facts(spent_rows=True)
+    status = dict(STATUS_ROW, reused=False, balance_sat=90)
+    cur, r = _address(
+        fake, client, status, 1, read_sum=90, rows_read=2, spend_revealed_key=True
+    )
+    body = r.json()
+    assert body["unspent_utxos"] == 1
+    assert body["unspent_value_sat"] == 90
+    assert body["pubkey_exposed"] is True
+    assert body["at_risk"] is True
+    count_sql = next(s for s in cur.sql() if "AS rows_read, (COUNT" in s)
+    assert "BOOL_OR(spent AND script_pub_type = ANY(%s))" in count_sql
+
+
+def test_legacy_spent_row_of_a_sibling_is_evidence(facts, fake, client):
+    facts(spent_rows=True)
+    status = dict(STATUS_ROW, reused=False, script_pub_type="P2WPKH")
+    cur, r = _address(
+        fake, client, status, 1, read_sum=900, q=P2WPKH, sibling_rows=(1, True)
+    )
+    assert r.json()["pubkey_exposed"] is True
+
+
 @pytest.mark.parametrize("script_type", ["P2SH", "P2WSH"])
 def test_script_hash_spend_does_not_prove_exposure(fake, client, script_type):
     """Spending P2SH/P2WSH reveals a script, which need not hold a key."""
     status = dict(STATUS_ROW, reused=True, script_pub_type=script_type)
-    _, r = _address(fake, client, status, 1, read_sum=700, output_type=script_type)
+    _, r = _address(
+        fake, client, status, 1, read_sum=700, output_type=script_type, q=P2SH
+    )
     body = r.json()
+    assert body["same_key_addresses"] == []
     assert body["pubkey_exposed"] is None
     assert body["at_risk"] is None
+
+
+def test_unspent_script_hash_address_is_unknown(fake, client):
+    """A P2SH/P2WSH address hides its keys: nothing can rule exposure out."""
+    status = dict(STATUS_ROW, reused=False, script_pub_type="P2SH")
+    _, r = _address(fake, client, status, 1, read_sum=700, output_type="P2SH", q=P2SH)
+    assert r.json()["pubkey_exposed"] is None
 
 
 def test_bootstrapped_history_makes_unspent_address_unknown(facts, fake, client):
@@ -522,26 +642,21 @@ def test_address_only_in_utxos_with_key_in_script_is_at_risk(fake, client):
 
 
 def test_address_unknown_is_404(fake, client):
-    cur, r = _address(fake, client, None, 0, q="1Nope")
+    _, r = _address(fake, client, None, 0, q="1Nope")
     assert r.status_code == 404
     assert r.json() == {"detail": "No stats found for address: 1Nope"}
-    # Spent rows confirmed absent: no extra lookup.
-    assert not any("AS known" in s for s in cur.sql())
 
 
 def test_address_with_only_spent_rows_is_not_404(facts, fake, client):
     """While spent rows are filtered, an address whose only rows are marked
     spent is still known: 200 with nothing unspent, not 404."""
     facts(spent_rows=True)
-    cur, r = _address(fake, client, None, 0, any_row=True)
+    _, r = _address(fake, client, None, 0, rows_read=1)
     body = r.json()
     assert r.status_code == 200
     assert body["unspent_utxos"] == 0
     assert body["at_risk"] is False
-    assert "SELECT EXISTS (SELECT 1 FROM utxos WHERE address = %s) AS known" in (
-        cur.sql()
-    )
-    _, r = _address(fake, client, None, 0, any_row=False, q="1Nope")
+    _, r = _address(fake, client, None, 0, rows_read=0, q="1Nope")
     assert r.status_code == 404
 
 
@@ -552,7 +667,7 @@ def test_address_many_outputs_complete_history_uses_balance_sat(caps, fake, clie
     assert body["unspent_value_sat"] == body["total_value_sat"] == 5000
     assert body["unspent_value_exact"] is True
     assert body["unspent_value_source"] == "address_status"
-    assert cur.executed[-1] == (READ_SQL, (KEY_TYPES, "1Addr", 100))
+    assert (READ_SQL, (KEY_TYPES, P2PKH, 100)) in cur.executed
 
 
 def test_address_many_outputs_after_dump_is_a_lower_bound(caps, facts, fake, client):
@@ -566,7 +681,7 @@ def test_address_many_outputs_after_dump_is_a_lower_bound(caps, facts, fake, cli
     assert body["unspent_value_exact"] is False
     assert body["unspent_value_source"] == "utxos"
     _, r = _address(
-        fake, client, dict(STATUS_ROW, balance_sat=900), 1000, read_sum=60, q="1B"
+        fake, client, dict(STATUS_ROW, balance_sat=900), 1000, read_sum=60, q=P2WPKH
     )
     body = r.json()
     assert body["unspent_value_sat"] == 900
@@ -597,14 +712,29 @@ def test_zero_lower_bound_leaves_funding_unknown(caps, fake, client):
     assert body["at_risk"] is None
 
 
+def test_exactly_sum_cap_outputs_are_all_read(caps, facts, fake, client):
+    """The count is exact below the count cap, so reading sum_cap outputs of
+    an address that has exactly sum_cap read them all."""
+    caps(1000, 3)
+    facts(history_complete=False)
+    _, r = _address(fake, client, dict(STATUS_ROW, balance_sat=1), 3, read_sum=100)
+    body = r.json()
+    assert body["unspent_value_sat"] == 100
+    assert body["unspent_value_exact"] is True
+    _, r = _address(
+        fake, client, dict(STATUS_ROW, balance_sat=1), 4, read_sum=100, q=P2WPKH
+    )
+    assert r.json()["unspent_value_exact"] is False
+
+
 def test_many_outputs_p2pkh_exposure_needs_every_output(caps, fake, client):
     """A P2PK output may hide among the unread outputs of a P2PKH address;
-    other types can't share their address with one."""
+    a P2WPKH address can't hold one."""
     status = dict(STATUS_ROW, reused=False)
     _, r = _address(fake, client, status, 1000, read_sum=5)
     assert r.json()["pubkey_exposed"] is None
     status = dict(STATUS_ROW, reused=False, script_pub_type="P2WPKH")
-    _, r = _address(fake, client, status, 1000, read_sum=5, q="1B")
+    _, r = _address(fake, client, status, 1000, read_sum=5, q=P2WPKH)
     assert r.json()["pubkey_exposed"] is False
 
 
@@ -614,7 +744,7 @@ def test_address_sum_cap_never_exceeds_count_cap(caps, fake, client):
     body = r.json()
     # Capped count: the sum over 10 outputs is a lower bound, not exact.
     assert body["unspent_value_exact"] is False
-    assert cur.executed[-1][1] == (KEY_TYPES, "1Addr", 10)
+    assert (READ_SQL, (KEY_TYPES, P2PKH, 10)) in cur.executed
 
 
 @pytest.mark.parametrize("spent_rows", [True, None])
@@ -624,9 +754,17 @@ def test_address_filters_spent_rows_unless_confirmed_absent(
     facts(spent_rows=spent_rows)
     cur, r = _address(fake, client, STATUS_ROW, 3, read_sum=5000)
     assert r.status_code == 200
-    utxo_sql = [s for s in cur.sql() if "FROM utxos" in s]
-    assert len(utxo_sql) == 2
-    assert all("WHERE address = %s AND NOT spent LIMIT %s" in s for s in utxo_sql)
+    read = next(s for s in cur.sql() if "AS key_in_output" in s)
+    assert "WHERE address = %s AND NOT spent LIMIT %s" in read
+    assert not any("SELECT 1 FROM utxos" in s for s in cur.sql())  # no index-only
+
+
+def test_capped_read_of_spent_rows_leaves_exposure_unknown(caps, facts, fake, client):
+    """While spent rows may exist, a capped read may have missed one."""
+    facts(spent_rows=None)
+    status = dict(STATUS_ROW, reused=False, script_pub_type="P2WPKH")
+    _, r = _address(fake, client, status, 900, read_sum=5, q=P2WPKH, rows_read=1000)
+    assert r.json()["pubkey_exposed"] is None
 
 
 # --------------------------------------------------------------------------
@@ -657,21 +795,29 @@ def test_probe_spent_rows(fake, has_index, spent_row, expected):
 
 
 @pytest.mark.parametrize(
-    "first_height,dump_marker,expected",
+    "first,last,scanned,dump_marker,expected",
     [
-        (1, False, True),
-        (0, False, True),
-        (923867, True, False),  # read_utxo()'s marker at the dump height
-        (1, True, False),
-        (500, False, False),
-        (None, False, None),  # nothing indexed yet
+        (1, 100, 100, False, True),
+        (0, 100, 101, False, True),
+        (1, 4, 3, False, False),  # heights 1, 2, 4: a skipped block
+        (1, 100, 101, False, False),  # a block logged twice: not provable
+        (923867, 923900, 34, True, False),  # read_utxo()'s dump marker
+        (1, 100, 100, True, False),
+        (500, 600, 101, False, False),  # didn't start at genesis
+        (1, 100, None, False, None),  # counter not seeded yet
+        (None, None, None, False, None),  # nothing indexed yet
     ],
 )
-def test_probe_history_complete(fake, first_height, dump_marker, expected):
+def test_probe_history_complete(fake, first, last, scanned, dump_marker, expected):
     fake(
         {
             r"AS first_height": [
-                {"first_height": first_height, "dump_marker": dump_marker}
+                {
+                    "first_height": first,
+                    "last_height": last,
+                    "scanned_blocks": scanned,
+                    "dump_marker": dump_marker,
+                }
             ]
         }
     )
@@ -683,7 +829,7 @@ def _no_pool(monkeypatch):
     monkeypatch.setattr(api.db, "shutdown_pool", lambda: None)
 
 
-def test_lifespan_probes_unknown_facts(monkeypatch):
+def test_lifespan_probes_the_facts(monkeypatch):
     _no_pool(monkeypatch)
     monkeypatch.setattr(api, "SPENT_ROWS", None)
     monkeypatch.setattr(api, "HISTORY_COMPLETE", None)
@@ -715,22 +861,40 @@ def test_failed_probe_stays_cautious_and_retries(monkeypatch, caplog):
     assert api.HISTORY_COMPLETE is True
     api.refresh_db_facts()  # too soon: no new probe
     assert len(calls) == 1
-    now[0] += api.DB_FACTS_RETRY_SECONDS
+    now[0] += api.DB_FACTS_REFRESH_SECONDS
     monkeypatch.setattr(api, "probe_spent_rows", lambda: False)
     api.refresh_db_facts()
     assert api.SPENT_ROWS is False
 
 
-def test_known_facts_are_not_probed_again(monkeypatch):
-    monkeypatch.setattr(api, "SPENT_ROWS", True)
-    monkeypatch.setattr(api, "HISTORY_COMPLETE", False)
+def test_history_is_reprobed_and_can_be_lost(monkeypatch):
+    """A block skipped after startup must not leave the worker trusting its
+    old answer; SPENT_ROWS, once known, isn't probed again."""
+    monkeypatch.setattr(api, "SPENT_ROWS", False)
+    monkeypatch.setattr(api, "HISTORY_COMPLETE", True)
+    now = [1000.0]
+    monkeypatch.setattr(api.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(api, "_db_facts_checked_at", now[0])
 
     def fail():
         raise AssertionError("probed")
 
     monkeypatch.setattr(api, "probe_spent_rows", fail)
-    monkeypatch.setattr(api, "probe_history_complete", fail)
-    api.refresh_db_facts(force=True)
+    monkeypatch.setattr(api, "probe_history_complete", lambda: False)
+    api.refresh_db_facts()
+    assert api.HISTORY_COMPLETE is True  # within the refresh interval
+    now[0] += api.DB_FACTS_REFRESH_SECONDS
+    api.refresh_db_facts()
+    assert api.HISTORY_COMPLETE is False
+
+    def broken():
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(api, "probe_history_complete", broken)
+    monkeypatch.setattr(api, "HISTORY_COMPLETE", True)
+    now[0] += api.DB_FACTS_REFRESH_SECONDS
+    api.refresh_db_facts()
+    assert api.HISTORY_COMPLETE is None  # a failed probe is not trusted
 
 
 # --------------------------------------------------------------------------

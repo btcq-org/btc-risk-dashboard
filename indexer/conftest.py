@@ -17,7 +17,8 @@ def _reset_api_caches_and_limits():
             # these themselves.
             api.SPENT_ROWS = False
             api.HISTORY_COMPLETE = True
-            api._db_facts_checked_at = float("-inf")
+            # No probe during a test unless it asks for one.
+            api._db_facts_checked_at = float("inf")
         cache = sys.modules.get("indexer.cache")
         if cache is not None:
             cache.clear_all()

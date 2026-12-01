@@ -175,3 +175,44 @@ def get_script_type(script_hex: str, address: str) -> str:
         return "Bech32"
 
     return "unknown"
+
+
+def key_hash_addresses(address: str) -> Optional[Dict[str, str]]:
+    """The standard addresses of the key hash behind a P2PKH or P2WPKH address.
+
+    P2PKH, P2WPKH and P2SH-wrapped P2WPKH all commit to the same 20-byte
+    hash160 of a (compressed) public key, and a P2PK output is indexed under
+    its key's P2PKH address (``address_from_vout``). So when any of them
+    reveals the key, it is revealed for all of them. Returns
+    ``{"P2PKH": ..., "P2WPKH": ..., "P2SH-P2WPKH": ...}`` (the input address
+    among them), or None when the address is not P2PKH or P2WPKH: a P2SH or
+    P2WSH address hides its script, and a P2TR address holds a tweaked key.
+    """
+    from pycoin.encoding.hash import hash160
+
+    try:
+        script = network.contract.for_address(address)
+    except Exception:
+        return None
+    if script is None:
+        return None
+    if (
+        len(script) == 25
+        and script[:3] == b"\x76\xa9\x14"
+        and script[23:] == b"\x88\xac"
+    ):
+        key_hash = script[3:23]
+    elif len(script) == 22 and script[:2] == b"\x00\x14":
+        key_hash = script[2:]
+    else:
+        return None
+    p2wpkh_script = b"\x00\x14" + key_hash
+    return {
+        "P2PKH": str(
+            network.address.for_script(b"\x76\xa9\x14" + key_hash + b"\x88\xac")
+        ),
+        "P2WPKH": str(network.address.for_script(p2wpkh_script)),
+        "P2SH-P2WPKH": str(
+            network.address.for_script(b"\xa9\x14" + hash160(p2wpkh_script) + b"\x87")
+        ),
+    }

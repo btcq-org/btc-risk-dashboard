@@ -85,6 +85,9 @@ class _EmptyCursor:
     def fetchone(self):
         return None
 
+    def fetchall(self):
+        return []
+
 
 def test_missing_address_returns_404(monkeypatch, client):
     _patch_cursor(monkeypatch, cursor=_EmptyCursor())

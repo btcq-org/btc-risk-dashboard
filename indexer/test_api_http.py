@@ -46,7 +46,7 @@ ANSWERS = {
     ],
     r"COUNT\(DISTINCT address\)": [{"address_count": 3}],
     r"FROM block_log ORDER BY": [BLOCK_ROW],
-    r"FROM address_status WHERE address = %s$": [ADDR_ROW],
+    r"FROM address_status WHERE address = (%s|ANY\(%s\))$": [ADDR_ROW],
     r"FROM address_status ORDER BY created_block": [ADDR_ROW] * 3,
     r"FROM address_status": [ADDR_ROW],
     r"reltuples": [{"estimate": 1000}],
@@ -84,7 +84,7 @@ ALL_GETS = [
 def _address_unknown(fakedb):
     """Make /address answer 404: the address is in neither address_status nor
     utxos."""
-    fakedb.answers[r"FROM address_status WHERE address = %s$"] = []
+    fakedb.answers[r"FROM address_status WHERE address = (%s|ANY\(%s\))$"] = []
     fakedb.answers[r"AS unspent_utxos"] = [{"unspent_utxos": 0}]
 
 
@@ -210,7 +210,7 @@ def test_long_keys_count_toward_the_byte_limit(fakedb, client, monkeypatch):
     be bounded by max_bytes."""
     monkeypatch.setattr(cache.CACHES["lookup"], "max_bytes", 100_000)
     monkeypatch.setattr(config, "API_RATE_LIMIT_ENABLED", False)
-    fakedb.answers[r"FROM address_status WHERE address = %s$"] = []
+    fakedb.answers[r"FROM address_status WHERE address = (%s|ANY\(%s\))$"] = []
     for i in range(100):
         r = client.get("/search", params={"q": f"{i:04d}" + "x" * 5000})
         assert r.json() == {"results": []}
@@ -317,7 +317,7 @@ def test_address_404_cached_briefly(fakedb, client):
 
 
 def test_empty_search_cached_with_negative_ttl(fakedb, client):
-    fakedb.answers[r"FROM address_status WHERE address = %s$"] = []
+    fakedb.answers[r"FROM address_status WHERE address = (%s|ANY\(%s\))$"] = []
     r = client.get("/search", params={"q": "nothing"})
     assert r.json() == {"results": []}
     assert _max_age(r) == int(config.API_CACHE_TTL_NEGATIVE)
