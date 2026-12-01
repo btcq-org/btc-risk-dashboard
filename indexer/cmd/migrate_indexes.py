@@ -33,10 +33,13 @@ address_status_type_reused_balance_idx
     otherwise walk all rows of that script type, or all rows with that
     reused value, and filter.
 utxos_spent_created_block_idx     utxos (created_block DESC) WHERE spent
-    /latest/utxos?spent=true when IS_UTXO is off. The indexer deletes spent
-    outputs in every mode today, so this index is empty and costs nothing to
-    maintain; without it the query reads every output to return nothing. If
-    spent outputs are ever kept, it serves the query directly.
+    Lets the API check at startup, reading at most one entry, whether utxos
+    still holds rows marked spent by the indexer before dedad9e (2025-11-11);
+    it serves /latest/utxos?spent=true only on such a database. Block
+    processing deletes spent outputs in every mode (IS_UTXO only selects
+    bootstrapping from a UTXO dump), so on a database indexed since then the
+    index is empty and free to maintain. Building it still reads all of utxos
+    once.
 
 Indexes dropped (only after their replacement exists and is valid)
 ------------------------------------------------------------------

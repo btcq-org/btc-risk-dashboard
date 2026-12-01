@@ -10,6 +10,13 @@ def _reset_api_caches_and_limits():
     Only touches modules that are already imported."""
 
     def reset():
+        api = sys.modules.get("indexer.api")
+        if api is not None:
+            # As after a successful startup probe on a database with no rows
+            # marked spent. Tests of the other cases set it themselves.
+            api.SPENT_ROWS = False
+            # No probe during a test unless it asks for one.
+            api._spent_rows_checked_at = float("inf")
         cache = sys.modules.get("indexer.cache")
         if cache is not None:
             cache.clear_all()
