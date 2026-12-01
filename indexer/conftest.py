@@ -12,13 +12,11 @@ def _reset_api_caches_and_limits():
     def reset():
         api = sys.modules.get("indexer.api")
         if api is not None:
-            # As after a successful startup probe on a database indexed from
-            # genesis with no rows marked spent. Tests of the other cases set
-            # these themselves.
+            # As after a successful startup probe on a database with no rows
+            # marked spent. Tests of the other cases set it themselves.
             api.SPENT_ROWS = False
-            api.HISTORY_COMPLETE = True
             # No probe during a test unless it asks for one.
-            api._db_facts_checked_at = float("inf")
+            api._spent_rows_checked_at = float("inf")
         cache = sys.modules.get("indexer.cache")
         if cache is not None:
             cache.clear_all()

@@ -35,6 +35,8 @@ ANSWERS = {
     # /search risk inputs (before the block_log/address_status patterns, which
     # its subqueries would also match).
     r"AS newest_block": [{"newest_block": 900000, "max_balance_sat": 10**9}],
+    # /address coverage (its block_log subquery would match the pattern below).
+    r"AS tracked_through": [{"tracked_through": 900000, "last_height": 900000}],
     r"^SELECT key, value FROM stats": STATS_ROWS,
     r"WITH latest_block_info": [
         {
@@ -673,7 +675,7 @@ from fastapi.testclient import TestClient
 from indexer import api
 
 # As after the startup probes: no database is touched.
-api.SPENT_ROWS, api.HISTORY_COMPLETE = False, True
+api.SPENT_ROWS = False
 c = TestClient(api.app)
 url = "/latest/utxos?spent=true"
 pre = {"Access-Control-Request-Method": "GET",

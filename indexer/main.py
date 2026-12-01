@@ -442,6 +442,45 @@ def insert_block_log(cur, block_rows):
         return
     bulk_insert_block_log_copy(cur, block_rows)
     increment_scanned_blocks(cur, len(block_rows))
+    advance_reuse_tracking(cur, [row[0] for row in block_rows])
+
+
+def advance_reuse_tracking(cur, heights):
+    """Advance stats.reuse_tracked_through over the heights just committed.
+
+    The marker says: every height from 1 through this one was committed, in
+    order, by an indexer that records each spend in address_status (reused,
+    balance_sat). The API trusts reused=false and balance_sat only for a
+    tip within it. It is created at 0 only by schema.sql on an empty
+    database; a database whose past was indexed by an older indexer (one
+    that didn't record spends), or bootstrapped from a UTXO dump, never has
+    it, so the API reports that history as unknown.
+
+    It moves only through heights that follow it with no gap, in the same
+    transaction as the block_log rows, so a rolled-back chunk rolls it back
+    too and a retried or duplicate height changes nothing. A skipped height
+    (catch-up continues past a block it can't read) stops it for good: the
+    blocks committed after the gap missed the spends of the gap's outputs,
+    so they aren't tracked even if the gap is filled later.
+    """
+    cur.execute(
+        "SELECT value FROM stats WHERE key = 'reuse_tracked_through' FOR UPDATE"
+    )
+    row = cur.fetchone()
+    if row is None:
+        return
+    through = new = row[0]
+    for height in sorted(set(heights)):
+        if height <= new:
+            continue
+        if height != new + 1:
+            break
+        new = height
+    if new != through:
+        cur.execute(
+            "UPDATE stats SET value = %s WHERE key = 'reuse_tracked_through'",
+            (new,),
+        )
 
 
 # Indexes on utxos that are only created once the bulk load is done: every

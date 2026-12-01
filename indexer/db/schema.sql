@@ -218,3 +218,16 @@ CREATE TABLE IF NOT EXISTS stats (
 INSERT INTO stats (key, value)
 SELECT 'scanned_blocks', COUNT(*) FROM block_log
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+
+-- Spend-tracking coverage, read by /address (see advance_reuse_tracking() in
+-- main.py): every height from 1 through this one was committed in order by
+-- an indexer that records spends in address_status. Started at 0 only when
+-- nothing has been indexed yet; otherwise (this file run against existing
+-- data, or a leftover from a previous schema) removed, because that past
+-- isn't known to have been tracked. migrate_indexes never creates it.
+DELETE FROM stats WHERE key = 'reuse_tracked_through';
+INSERT INTO stats (key, value)
+SELECT 'reuse_tracked_through', 0
+WHERE NOT EXISTS (SELECT 1 FROM block_log)
+  AND NOT EXISTS (SELECT 1 FROM utxos)
+  AND NOT EXISTS (SELECT 1 FROM address_status);
