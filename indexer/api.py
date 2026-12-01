@@ -1,5 +1,7 @@
 import logging
 import os
+import threading
+import time
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -50,24 +52,41 @@ if config.API_MAX_OFFSET < 0:
 # Script types whose output script holds the public key itself (P2PK: the key;
 # P2MS: every key; P2TR: the tweaked key), so the key is on-chain from the
 # moment the output exists, whether or not the address has ever spent.
-PUBKEY_IN_SCRIPT_TYPES = frozenset({"P2PK", "P2MS", "P2TR"})
+KEY_IN_OUTPUT_SCRIPT_TYPES = ("P2PK", "P2MS", "P2TR")
+# Script types whose spend reveals the public key (in the scriptSig or the
+# witness). Spending P2SH or P2WSH reveals a script, which need not contain a
+# key, so a spend of those doesn't establish exposure.
+KEY_ON_SPEND_SCRIPT_TYPES = frozenset({"P2PK", "P2PKH", "P2WPKH", "P2MS", "P2TR"})
 
-# True when utxos still holds rows marked spent. The indexer has deleted spent
-# outputs since dedad9e (2025-11-11); before that it marked them spent = true,
-# so a database indexed earlier may still hold such rows. Set once per worker
-# at startup (lifespan; it stays False with `--lifespan off`). When True, the
-# endpoints that read utxos filter on spent, at the cost of /address's
-# index-only count.
-LEGACY_SPENT_ROWS = False
+# Facts about the database that decide what /address and /latest/utxos can
+# claim, read by refresh_db_facts() (at startup, and again at most every
+# DB_FACTS_RETRY_SECONDS while one is still unknown). None = not known yet;
+# every reader treats None as the cautious answer.
+#
+# SPENT_ROWS: utxos holds rows marked spent. The indexer has deleted spent
+#   outputs since dedad9e (2025-11-11); before that it marked them spent =
+#   true, so a database indexed earlier may still hold such rows. Until this
+#   is known to be False, spent rows are filtered out.
+# HISTORY_COMPLETE: blocks were indexed from genesis. A database bootstrapped
+#   from a UTXO dump (IS_UTXO, read_utxo()) has no spend history before the
+#   dump: address_status.reused is FALSE for every imported address, and
+#   balance_sat misses the imported outputs of any address whose row a later
+#   block created before indexer/address.py ran. Only when this is True is
+#   reused=false taken as "never spent", or balance_sat as an exact total.
+SPENT_ROWS: Optional[bool] = None
+HISTORY_COMPLETE: Optional[bool] = None
+DB_FACTS_RETRY_SECONDS = 60.0
+_db_facts_lock = threading.Lock()
+_db_facts_checked_at = float("-inf")
 
 
-def detect_legacy_spent_rows() -> bool:
-    """Whether utxos holds any row marked spent.
+def probe_spent_rows() -> Optional[bool]:
+    """Whether utxos holds any row marked spent; None if it can't tell cheaply.
 
     Only checked through utxos_spent_created_block_idx, which holds exactly
     those rows, so the check reads at most one index entry. Without a valid
     index the same query would read the whole of utxos when there are none,
-    so it isn't run and the answer is False (logged).
+    so it isn't run.
     """
     with db.get_db_cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute("""
@@ -79,17 +98,85 @@ def detect_legacy_spent_rows() -> bool:
         """)
         if not cur.fetchone()["has_index"]:
             logger.warning(
-                "utxos_spent_created_block_idx is missing or invalid: not checking"
-                " utxos for rows marked spent (run `python -m"
-                " indexer.cmd.migrate_indexes`)"
+                "utxos_spent_created_block_idx is missing or invalid, so this"
+                " worker can't confirm that utxos holds no rows marked spent and"
+                " filters them out (run `python -m indexer.cmd.migrate_indexes`)"
             )
-            return False
+            return None
         # Same order as the index, so the plan is a one-entry index scan.
         cur.execute(
             "SELECT 1 AS present FROM utxos WHERE spent"
             " ORDER BY created_block DESC LIMIT 1"
         )
         return cur.fetchone() is not None
+
+
+def probe_history_complete() -> Optional[bool]:
+    """Whether blocks were indexed from genesis; None while block_log is empty.
+
+    From genesis, the lowest indexed height is 1 (or 0). read_utxo() records
+    the dump as a block_log row with block_timestamp 0, at the dump height.
+    Both reads are cheap: the lowest height is a top-1 read per chunk on
+    block_log_height_idx, and block_timestamp is the hypertable's time
+    dimension, so only the chunk holding timestamp 0 (if any) is read.
+    """
+    with db.get_db_cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("""
+            SELECT
+                (SELECT block_height FROM block_log
+                 ORDER BY block_height ASC LIMIT 1) AS first_height,
+                EXISTS (SELECT 1 FROM block_log WHERE block_timestamp = 0)
+                    AS dump_marker
+        """)
+        row = cur.fetchone()
+    if row is None or row["first_height"] is None:
+        return None
+    return row["first_height"] <= 1 and not row["dump_marker"]
+
+
+def refresh_db_facts(force: bool = False) -> None:
+    """Probe whichever of SPENT_ROWS / HISTORY_COMPLETE is still unknown.
+
+    Once both are known this returns at once. Otherwise it probes at most
+    every DB_FACTS_RETRY_SECONDS (``force`` skips the wait), in one thread at
+    a time; a failed probe leaves its fact unknown.
+    """
+    global SPENT_ROWS, HISTORY_COMPLETE, _db_facts_checked_at
+    if SPENT_ROWS is not None and HISTORY_COMPLETE is not None:
+        return
+    now = time.monotonic()
+    if not force and now - _db_facts_checked_at < DB_FACTS_RETRY_SECONDS:
+        return
+    if not _db_facts_lock.acquire(blocking=False):
+        return  # another thread is probing
+    try:
+        _db_facts_checked_at = now
+        if SPENT_ROWS is None:
+            try:
+                SPENT_ROWS = probe_spent_rows()
+            except Exception:
+                logger.warning(
+                    "could not check utxos for rows marked spent", exc_info=True
+                )
+            if SPENT_ROWS:
+                logger.warning(
+                    "utxos holds rows marked spent (indexed before spent outputs"
+                    " were deleted): /address and /latest/utxos filter them out"
+                )
+        if HISTORY_COMPLETE is None:
+            try:
+                HISTORY_COMPLETE = probe_history_complete()
+            except Exception:
+                logger.warning(
+                    "could not check how block_log was filled", exc_info=True
+                )
+            if HISTORY_COMPLETE is False:
+                logger.info(
+                    "blocks were not indexed from genesis (UTXO dump bootstrap):"
+                    " /address treats reused=false and balance_sat as incomplete"
+                )
+    finally:
+        _db_facts_lock.release()
 
 
 @asynccontextmanager
@@ -103,17 +190,7 @@ async def lifespan(app: FastAPI):
     # event loop with no timeout at all (unbounded latency instead of load
     # shedding), and that limiter is shared by all sync code in the process.
     db.init_pool(**API_POOL_SETTINGS)
-    global LEGACY_SPENT_ROWS
-    try:
-        LEGACY_SPENT_ROWS = detect_legacy_spent_rows()
-    except Exception:
-        # Not fatal: the API still serves, as if no rows were marked spent.
-        logger.warning("could not check utxos for rows marked spent", exc_info=True)
-    if LEGACY_SPENT_ROWS:
-        logger.warning(
-            "utxos holds rows marked spent (indexed before spent outputs were"
-            " deleted): /address and /latest/utxos filter them out"
-        )
+    refresh_db_facts(force=True)
     try:
         yield
     finally:
@@ -615,14 +692,16 @@ def latest_utxos(
     Walks utxos_created_block_idx backwards from the newest block.
 
     ``spent``: the indexer deletes spent outputs from utxos in every mode
-    (IS_UTXO only selects bootstrapping from a UTXO dump), so no row is ever
-    spent. spent=true is therefore always empty and is answered without a
-    query; spent=false is the same as no filter. Only a database still holding
-    rows marked spent by the pre-2025-11 indexer (LEGACY_SPENT_ROWS) filters:
-    spent=true walks utxos_spent_created_block_idx, spent=false skips them.
+    (IS_UTXO only selects bootstrapping from a UTXO dump), so once this worker
+    has confirmed that no row is marked spent (SPENT_ROWS is False),
+    spent=true is answered with [] without a query and spent=false is the
+    same as no filter. Until then (an older database may still hold rows the
+    pre-2025-11 indexer marked spent) both filter: spent=true walks
+    utxos_spent_created_block_idx, spent=false skips the spent rows.
     """
+    refresh_db_facts()
     where_sql = ""
-    if LEGACY_SPENT_ROWS:
+    if SPENT_ROWS is not False:
         if spent is not None:
             where_sql = "WHERE spent" if spent else "WHERE NOT spent"
     elif spent:
@@ -700,12 +779,24 @@ def latest_addresses(limit: int = Query(150, ge=1, le=1000)):
 def address_utxo_stats(q: str = Query(..., min_length=1)):
     """Quantum-exposure stats for one address.
 
-    ``pubkey_exposed``: the address's public key is on-chain. True when its
-    script type puts the key in the output script (P2PK, P2MS, P2TR) or when
-    it has spent before (``reused`` in address_status); null when neither is
-    known (no address_status row, and a script type that hides the key).
-    ``at_risk`` = ``pubkey_exposed`` and ``unspent_value_sat > 0``: false
-    without funds, null when ``pubkey_exposed`` is null.
+    ``at_risk`` = ``pubkey_exposed`` AND funded, three-valued: false if
+    either is known false, null if either is unknown, else true.
+
+    ``pubkey_exposed``: the address's public key is on-chain.
+      - true: one of its unspent outputs holds the key in its script (P2PK,
+        P2MS, P2TR; checked on the outputs themselves, because P2PK and P2PKH
+        outputs of one key share an address and address_status keeps only the
+        first script type), or it has spent (``reused``) and its type reveals
+        the key when spent (P2PKH, P2WPKH, ...).
+      - false: none of that, and the answer is complete: spend history goes
+        back to genesis (``reuse_history_complete``), and for a P2PKH address
+        (which shares its address with P2PK outputs of the same key) every
+        output was read.
+      - null otherwise: a P2SH/P2WSH spend (it reveals a script, which need
+        not contain a key), no address_status row, a P2PKH address with more
+        outputs than API_UTXO_SUM_CAP, or a database bootstrapped from a UTXO
+        dump (no spends before the dump are recorded, so reused=false proves
+        nothing).
 
     The indexer deletes spent outputs from utxos in every mode, so only
     unspent outputs are counted: ``total_utxos`` == ``unspent_utxos`` and
@@ -713,22 +804,24 @@ def address_utxo_stats(q: str = Query(..., min_length=1)):
     ``spent_value_sat`` are null and ``spent_history_available`` is false.
 
     ``unspent_utxos`` is counted up to API_UTXO_COUNT_CAP on utxos_address_idx;
-    at the cap it is a lower bound and ``utxo_count_capped`` is true.
-    ``unspent_value_source`` says where ``unspent_value_sat`` comes from:
-      - ``utxos``: the exact sum (fewer than API_UTXO_SUM_CAP outputs);
-      - ``address_status``: address_status.balance_sat, the indexer's running
-        total (more outputs than that, and a positive balance_sat);
-      - ``utxos_lower_bound``: the sum of the first API_UTXO_SUM_CAP outputs
-        (more outputs, and no usable balance_sat: no address_status row, or a
-        balance_sat <= 0, which happens when an output spent after an IS_UTXO
-        bootstrap created the row before indexer/address.py filled it).
+    at the cap it is a lower bound and ``utxo_count_capped`` is true. At most
+    API_UTXO_SUM_CAP outputs are read (one table read each). The value is
+    exact (``unspent_value_exact``) when that covered every output, or when
+    the history is complete and address_status.balance_sat (the indexer's
+    running total) is at least what was read. Otherwise it is a lower bound:
+    the larger of the partial sum and balance_sat, which after a dump import
+    can miss the imported outputs. ``unspent_value_source`` says which of the
+    two (``utxos``, ``address_status``) it is.
 
     All reads come from one snapshot. 404 only when the address is in
     neither address_status nor utxos.
     """
-    # Rows marked spent by the pre-2025-11 indexer (see LEGACY_SPENT_ROWS).
-    # The filter costs the count its index-only scan, so only when needed.
-    unspent_sql = " AND NOT spent" if LEGACY_SPENT_ROWS else ""
+    refresh_db_facts()
+    # Filter rows marked spent until this worker has confirmed there are
+    # none. The filter costs the count its index-only scan.
+    filter_spent = SPENT_ROWS is not False
+    history_complete = HISTORY_COMPLETE is True
+    unspent_sql = " AND NOT spent" if filter_spent else ""
     count_cap = config.API_UTXO_COUNT_CAP
     sum_cap = min(config.API_UTXO_SUM_CAP, count_cap)
     with db.get_db_cursor(cursor_factory=RealDictCursor) as cur:
@@ -751,7 +844,7 @@ def address_utxo_stats(q: str = Query(..., min_length=1)):
         status = cur.fetchone()
 
         # Unspent outputs, counted up to the cap on utxos_address_idx: the
-        # same index-only count as /search, so no table reads.
+        # same index-only count as /search (without the spent filter).
         cur.execute(
             f"""
             SELECT COUNT(*)::bigint AS unspent_utxos
@@ -764,68 +857,100 @@ def address_utxo_stats(q: str = Query(..., min_length=1)):
         capped = unspent_utxos >= count_cap
 
         if status is None and unspent_utxos == 0:
-            raise HTTPException(
-                status_code=404, detail=f"No stats found for address: {q}"
-            )
+            known = False
+            if filter_spent:
+                # The address may still have rows marked spent: it is known.
+                cur.execute(
+                    "SELECT EXISTS (SELECT 1 FROM utxos WHERE address = %s) AS known",
+                    (q,),
+                )
+                known = bool(cur.fetchone()["known"])
+            if not known:
+                raise HTTPException(
+                    status_code=404, detail=f"No stats found for address: {q}"
+                )
 
-        script_type = status["script_pub_type"] if status else None
-        if unspent_utxos == 0:
-            unspent_value_sat, value_source = 0, "utxos"
-        elif (
-            unspent_utxos >= sum_cap
-            and status is not None
-            and int(status["balance_sat"]) > 0
-        ):
-            # The sum would read a table row per output (up to sum_cap random
-            # reads, more for the exact total). balance_sat is the indexer's
-            # running total of the same unspent outputs, so use it instead.
-            unspent_value_sat = int(status["balance_sat"])
-            value_source = "address_status"
-        else:
-            # Exact under sum_cap (every output is read); otherwise a lower
-            # bound, used only when balance_sat can't be trusted (see above).
+        # Read up to sum_cap outputs: their value, and whether any holds the
+        # key in its script.
+        read_sum, key_in_output, output_type = 0, False, None
+        if unspent_utxos > 0:
             cur.execute(
                 f"""
                 SELECT
-                    COALESCE(SUM(value_sat), 0)::bigint AS unspent_value_sat,
-                    MAX(script_pub_type) AS script_pub_type
+                    COALESCE(SUM(value_sat), 0)::bigint AS value_sat,
+                    COALESCE(BOOL_OR(script_pub_type = ANY(%s)), FALSE)
+                        AS key_in_output,
+                    MIN(script_pub_type) AS script_pub_type
                 FROM (
                     SELECT value_sat, script_pub_type FROM utxos
                     WHERE address = %s{unspent_sql} LIMIT %s
                 ) t
             """,
-                (q, sum_cap),
+                (list(KEY_IN_OUTPUT_SCRIPT_TYPES), q, sum_cap),
             )
             row = cur.fetchone() or {}
-            unspent_value_sat = int(row.get("unspent_value_sat") or 0)
-            value_source = "utxos" if unspent_utxos < sum_cap else "utxos_lower_bound"
-            # No address_status row: take the script type from the outputs.
-            script_type = script_type or row.get("script_pub_type")
+            read_sum = int(row.get("value_sat") or 0)
+            key_in_output = bool(row.get("key_in_output"))
+            output_type = row.get("script_pub_type")
+    all_read = unspent_utxos < sum_cap
 
+    balance_sat = int(status["balance_sat"]) if status is not None else None
+    if all_read:
+        unspent_value_sat, value_exact, value_source = read_sum, True, "utxos"
+    elif balance_sat is not None and balance_sat > 0 and balance_sat >= read_sum:
+        # After a dump import balance_sat can miss imported outputs, so it is
+        # exact only when blocks were indexed from genesis. A balance_sat <= 0
+        # beside unspent outputs is wrong either way (a spend recorded before
+        # the row held the imported outputs), so it is never used.
+        unspent_value_sat, value_source = balance_sat, "address_status"
+        value_exact = history_complete
+    else:
+        unspent_value_sat, value_exact, value_source = read_sum, False, "utxos"
+    if unspent_value_sat > 0:
+        funded = True
+    elif value_exact:
+        funded = False
+    else:
+        funded = None  # a lower bound of 0 says nothing
+
+    script_type = status["script_pub_type"] if status else output_type
     reused = status["reused"] if status is not None else None
-    if script_type in PUBKEY_IN_SCRIPT_TYPES or reused:
+    if key_in_output or script_type in KEY_IN_OUTPUT_SCRIPT_TYPES:
         pubkey_exposed = True
-    elif reused is None:
-        pubkey_exposed = None
-    else:
+    elif reused:
+        pubkey_exposed = True if script_type in KEY_ON_SPEND_SCRIPT_TYPES else None
+    elif (
+        reused is False
+        and history_complete
+        # Only a P2PKH address can hide a P2PK output (they share the address
+        # of one key), so only there must every output have been read.
+        and (all_read or script_type not in ("P2PKH", None))
+    ):
         pubkey_exposed = False
-    if unspent_value_sat <= 0:
-        at_risk = False
     else:
-        at_risk = pubkey_exposed
+        pubkey_exposed = None
+
+    if pubkey_exposed is False or funded is False:
+        at_risk = False
+    elif pubkey_exposed is None or funded is None:
+        at_risk = None
+    else:
+        at_risk = True
 
     return {
         "address": q,
         "script_pub_type": script_type,
         "created_block": status["created_block"] if status else None,
-        "balance_sat": status["balance_sat"] if status else None,
+        "balance_sat": balance_sat,
         "reused": reused,
+        "reuse_history_complete": history_complete,
         "pubkey_exposed": pubkey_exposed,
         "at_risk": at_risk,
         "total_utxos": unspent_utxos,
         "unspent_utxos": unspent_utxos,
         "utxo_count_capped": capped,
         "unspent_value_sat": unspent_value_sat,
+        "unspent_value_exact": value_exact,
         "unspent_value_source": value_source,
         "total_value_sat": unspent_value_sat,
         "spent_utxos": None,

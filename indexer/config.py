@@ -78,9 +78,10 @@ API_COUNT_CAP = int(os.getenv("API_COUNT_CAP", "10000"))
 # /search counts at most this many UTXOs per address; at the cap,
 # `utxo_count_capped` is true.
 API_UTXO_COUNT_CAP = int(os.getenv("API_UTXO_COUNT_CAP", "100000"))
-# /address sums an address's output values (one table read per output) only
-# when it has fewer outputs than this; with more it reports
-# address_status.balance_sat (unspent_value_source="address_status").
+# /address reads at most this many of an address's outputs (one table read
+# each) to sum their values and look for keys in their scripts. With more,
+# the value is address_status.balance_sat when that is known to be exact, and
+# otherwise a lower bound (unspent_value_exact=false).
 API_UTXO_SUM_CAP = int(os.getenv("API_UTXO_SUM_CAP", "10000"))
 
 # ---------------------------------------------------------------------------

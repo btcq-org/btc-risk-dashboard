@@ -63,7 +63,9 @@ ANSWERS = {
         }
     ],
     r"AS unspent_utxos": [{"unspent_utxos": 2}],
-    r"AS unspent_value_sat": [{"unspent_value_sat": 12345}],
+    r"AS key_in_output": [
+        {"value_sat": 12345, "key_in_output": False, "script_pub_type": "P2WPKH"}
+    ],
 }
 
 ALL_GETS = [
@@ -670,6 +672,8 @@ import json
 from fastapi.testclient import TestClient
 from indexer import api
 
+# As after the startup probes: no database is touched.
+api.SPENT_ROWS, api.HISTORY_COMPLETE = False, True
 c = TestClient(api.app)
 url = "/latest/utxos?spent=true"
 pre = {"Access-Control-Request-Method": "GET",
