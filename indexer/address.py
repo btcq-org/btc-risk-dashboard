@@ -87,7 +87,7 @@ def calculate_addresses_from_utxos(return_total: bool = False):
             FROM utxos
             WHERE address IS NOT NULL AND address <> ''
             GROUP BY address
-            ON CONFLICT (address) DO NOTHING
+            ON CONFLICT (address) DO UPDATE SET balance_sat = EXCLUDED.balance_sat
         """)
         
         # Get count of inserted rows using rowcount (more efficient than fetching all rows)
