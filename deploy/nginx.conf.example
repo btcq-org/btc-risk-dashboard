@@ -55,11 +55,15 @@ limit_req_zone $btcq_client zone=btcq_status:10m rate=1r/s;
 # Concurrent connections per client.
 limit_conn_zone $btcq_client zone=btcq_conn:10m;
 
-# For the 429 page below: like the API, send CORS headers only on CORS
-# requests (an empty value makes add_header skip the header).
-map $http_origin $btcq_cors_credentials {
+# For the 429 page below: answer CORS like the API, and only on CORS
+# requests (an empty value makes add_header skip the header). This matches
+# the default API_CORS_ORIGINS=*. If you set API_CORS_ORIGINS to a list,
+# list the same origins here instead, each mapped to $http_origin, e.g.
+#     "https://dashboard.example" $http_origin;
+#     default                     "";
+map $http_origin $btcq_cors_origin {
     ""      "";
-    default "true";
+    default "*";
 }
 
 limit_req_status 429;
@@ -101,10 +105,9 @@ server {
         default_type application/json;
         add_header Retry-After 1 always;
         add_header Cache-Control no-store always;
-        # Same CORS answer as the API (allow all origins, with credentials):
-        # echo the Origin. add_header skips it when there is no Origin.
-        add_header Access-Control-Allow-Origin $http_origin always;
-        add_header Access-Control-Allow-Credentials $btcq_cors_credentials always;
+        # Same CORS answer as the API (see $btcq_cors_origin above; never
+        # with credentials). add_header skips it when there is no Origin.
+        add_header Access-Control-Allow-Origin $btcq_cors_origin always;
         add_header Vary Origin always;
         return 429 '{"detail":"rate limit exceeded"}';
     }
@@ -162,9 +165,10 @@ server {
 # proxy_cache_methods GET HEAD;
 # # Key on the full URI including the query string. The API normalises
 # # parameter order itself, so different orders are only a few extra entries.
-# # $http_origin is in the key because the API echoes the request's Origin in
-# # Access-Control-Allow-Origin: a copy made for one origin must not be served
-# # to another. The space separates the fields unambiguously: nginx >= 1.21.1
+# # $http_origin is in the key because, with API_CORS_ORIGINS set to a list,
+# # the API echoes an allowed Origin in Access-Control-Allow-Origin (and sends
+# # none for other origins): a copy made for one origin must not be served to
+# # another. The space separates the fields unambiguously: nginx >= 1.21.1
 # # rejects request lines containing spaces, so $request_uri never has one.
 # # Without it, "/search?q=ab" from origin "https://x" and
 # # "/search?q=abhttps://x" with no Origin would share an entry, and anyone

@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS utxos (
 -- Index on created_block for /latest/utxos and the per-block address count in
 -- /stats/overview.
 -- CREATE INDEX IF NOT EXISTS utxos_created_block_idx ON utxos (created_block DESC);
--- /latest/utxos?spent=true (empty while the indexer deletes spent outputs).
+-- The API's startup check for rows marked spent by the pre-2025-11 indexer.
+-- Empty otherwise (spent outputs are deleted in every mode).
 -- CREATE INDEX IF NOT EXISTS utxos_spent_created_block_idx ON utxos (created_block DESC) WHERE spent;
 --
 -- These utxos indexes are deliberately NOT created here: extra indexes slow the
@@ -217,3 +218,16 @@ CREATE TABLE IF NOT EXISTS stats (
 INSERT INTO stats (key, value)
 SELECT 'scanned_blocks', COUNT(*) FROM block_log
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+
+-- Spend-tracking coverage, read by /address (see advance_reuse_tracking() in
+-- main.py): every height from 1 through this one was committed in order by
+-- an indexer that records spends in address_status. Started at 0 only when
+-- nothing has been indexed yet; otherwise (this file run against existing
+-- data, or a leftover from a previous schema) removed, because that past
+-- isn't known to have been tracked. migrate_indexes never creates it.
+DELETE FROM stats WHERE key = 'reuse_tracked_through';
+INSERT INTO stats (key, value)
+SELECT 'reuse_tracked_through', 0
+WHERE NOT EXISTS (SELECT 1 FROM block_log)
+  AND NOT EXISTS (SELECT 1 FROM utxos)
+  AND NOT EXISTS (SELECT 1 FROM address_status);

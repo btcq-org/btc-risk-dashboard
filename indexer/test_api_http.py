@@ -32,6 +32,11 @@ ADDR_ROW = {
     "balance_sat": 12345,
 }
 ANSWERS = {
+    # /search risk inputs (before the block_log/address_status patterns, which
+    # its subqueries would also match).
+    r"AS newest_block": [{"newest_block": 900000, "max_balance_sat": 10**9}],
+    # /address coverage (its block_log subquery would match the pattern below).
+    r"AS tracked_through": [{"tracked_through": 900000, "last_height": 900000}],
     r"^SELECT key, value FROM stats": STATS_ROWS,
     r"WITH latest_block_info": [
         {
@@ -43,7 +48,7 @@ ANSWERS = {
     ],
     r"COUNT\(DISTINCT address\)": [{"address_count": 3}],
     r"FROM block_log ORDER BY": [BLOCK_ROW],
-    r"FROM address_status WHERE address = %s$": [ADDR_ROW],
+    r"FROM address_status WHERE address = (%s|ANY\(%s\))$": [ADDR_ROW],
     r"FROM address_status ORDER BY created_block": [ADDR_ROW] * 3,
     r"FROM address_status": [ADDR_ROW],
     r"reltuples": [{"estimate": 1000}],
@@ -59,8 +64,9 @@ ANSWERS = {
             "total_sat": Decimal("10"),
         }
     ],
-    r"FROM utxos WHERE address = %s GROUP BY": [
-        {"address": "bc1qexample", "total_utxos": 2, "spent_utxos": 1}
+    r"AS unspent_utxos": [{"unspent_utxos": 2}],
+    r"AS key_in_output": [
+        {"value_sat": 12345, "key_in_output": False, "script_pub_type": "P2WPKH"}
     ],
 }
 
@@ -75,6 +81,13 @@ ALL_GETS = [
     "/search?q=bc1qexample",
     "/address?q=bc1qexample",
 ]
+
+
+def _address_unknown(fakedb):
+    """Make /address answer 404: the address is in neither address_status nor
+    utxos."""
+    fakedb.answers[r"FROM address_status WHERE address = (%s|ANY\(%s\))$"] = []
+    fakedb.answers[r"AS unspent_utxos"] = [{"unspent_utxos": 0}]
 
 
 class DB:
@@ -185,7 +198,7 @@ def test_header_follows_configured_stale_window(fakedb, client, monkeypatch):
         f"public, max-age={int(config.API_CACHE_TTL_STATS)}"
     )
     monkeypatch.setattr(cache.CACHES["lookup"], "stale_window", 3.0)
-    fakedb.answers[r"FROM utxos WHERE address = %s GROUP BY"] = []
+    _address_unknown(fakedb)
     r = client.get("/address", params={"q": "1Missing"})  # negative entry
     assert r.status_code == 404
     assert r.headers["cache-control"] == (
@@ -199,7 +212,7 @@ def test_long_keys_count_toward_the_byte_limit(fakedb, client, monkeypatch):
     be bounded by max_bytes."""
     monkeypatch.setattr(cache.CACHES["lookup"], "max_bytes", 100_000)
     monkeypatch.setattr(config, "API_RATE_LIMIT_ENABLED", False)
-    fakedb.answers[r"FROM address_status WHERE address = %s$"] = []
+    fakedb.answers[r"FROM address_status WHERE address = (%s|ANY\(%s\))$"] = []
     for i in range(100):
         r = client.get("/search", params={"q": f"{i:04d}" + "x" * 5000})
         assert r.json() == {"results": []}
@@ -295,7 +308,7 @@ def test_api_cache_disabled_bypasses_cache(fakedb, client, monkeypatch):
 
 
 def test_address_404_cached_briefly(fakedb, client):
-    fakedb.answers[r"FROM utxos WHERE address = %s GROUP BY"] = []
+    _address_unknown(fakedb)
     r1 = client.get("/address", params={"q": "1Missing"})
     r2 = client.get("/address", params={"q": "1Missing"})
     assert r1.status_code == r2.status_code == 404
@@ -306,7 +319,7 @@ def test_address_404_cached_briefly(fakedb, client):
 
 
 def test_empty_search_cached_with_negative_ttl(fakedb, client):
-    fakedb.answers[r"FROM address_status WHERE address = %s$"] = []
+    fakedb.answers[r"FROM address_status WHERE address = (%s|ANY\(%s\))$"] = []
     r = client.get("/search", params={"q": "nothing"})
     assert r.json() == {"results": []}
     assert _max_age(r) == int(config.API_CACHE_TTL_NEGATIVE)
@@ -616,3 +629,97 @@ def test_openapi_parameters_unchanged():
         for method, op in ops.items()
     }
     assert current == snapshot
+
+
+# --------------------------------------------------------------------- CORS
+
+
+def test_cors_default_allows_any_origin_without_credentials(fakedb, client):
+    assert config.API_CORS_ORIGINS == ["*"]  # the default
+    origin = {"Origin": "https://anything.example"}
+    responses = [client.get(url, headers=origin) for url in ALL_GETS]
+    _address_unknown(fakedb)
+    responses.append(client.get("/address?q=1Missing", headers=origin))  # 404
+    fakedb.exc = db.PoolTimeout("busy")
+    responses.append(client.get("/latest/blocks?limit=3", headers=origin))  # 503
+    assert [r.status_code for r in responses] == [200] * len(ALL_GETS) + [404, 503]
+    for r in responses:
+        assert r.headers["access-control-allow-origin"] == "*"
+        assert "access-control-allow-credentials" not in r.headers
+
+
+def test_cors_preflight_for_get(client):
+    h = {
+        "Origin": "https://anything.example",
+        "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "if-none-match",
+    }
+    r = client.options("/search", headers=h)
+    assert r.status_code == 200
+    assert r.headers["access-control-allow-origin"] == "*"
+    assert "GET" in r.headers["access-control-allow-methods"]
+    assert "if-none-match" in r.headers["access-control-allow-headers"].lower()
+    assert "access-control-allow-credentials" not in r.headers
+    # Only GET (and OPTIONS) are allowed.
+    bad = client.options(
+        "/search", headers={**h, "Access-Control-Request-Method": "POST"}
+    )
+    assert bad.status_code == 400
+
+
+# Runs in a fresh interpreter: CORS settings are read when indexer.api is
+# imported. /latest/utxos?spent=true runs no SQL, so no database is needed.
+_CORS_SCRIPT = """
+import json
+from fastapi.testclient import TestClient
+from indexer import api
+
+# As after the startup probes: no database is touched.
+api.SPENT_ROWS = False
+c = TestClient(api.app)
+url = "/latest/utxos?spent=true"
+pre = {"Access-Control-Request-Method": "GET",
+       "Access-Control-Request-Headers": "If-None-Match"}
+out = {
+    "allowed": c.get(url, headers={"Origin": "https://a.example"}),
+    "evil": c.get(url, headers={"Origin": "https://evil.example"}),
+    "preflight": c.options(url, headers={"Origin": "https://a.example", **pre}),
+    "preflight_evil": c.options(
+        url, headers={"Origin": "https://evil.example", **pre}),
+}
+print(json.dumps({k: [r.status_code, dict(r.headers)] for k, r in out.items()}))
+"""
+
+
+def test_cors_origin_list_from_env():
+    import os
+    import subprocess
+    import sys
+
+    r = subprocess.run(
+        [sys.executable, "-c", _CORS_SCRIPT],
+        cwd=Path(__file__).resolve().parent.parent,
+        env={**os.environ, "API_CORS_ORIGINS": " https://a.example, https://b.example"},
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+
+    status, h = out["allowed"]
+    assert status == 200
+    assert h["access-control-allow-origin"] == "https://a.example"
+    assert "origin" in h["vary"].lower()
+
+    status, h = out["evil"]
+    assert status == 200  # the response is sent; the browser won't expose it
+    assert "access-control-allow-origin" not in h
+
+    status, h = out["preflight"]
+    assert status == 200
+    assert h["access-control-allow-origin"] == "https://a.example"
+
+    assert out["preflight_evil"][0] == 400
+
+    for status, h in out.values():
+        assert "access-control-allow-credentials" not in h

@@ -78,6 +78,11 @@ API_COUNT_CAP = int(os.getenv("API_COUNT_CAP", "10000"))
 # /search counts at most this many UTXOs per address; at the cap,
 # `utxo_count_capped` is true.
 API_UTXO_COUNT_CAP = int(os.getenv("API_UTXO_COUNT_CAP", "100000"))
+# /address reads at most this many of an address's outputs (one table read
+# each) to sum their values and look for keys in their scripts. With more,
+# the value is address_status.balance_sat when that is known to be exact, and
+# otherwise a lower bound (unspent_value_exact=false).
+API_UTXO_SUM_CAP = int(os.getenv("API_UTXO_SUM_CAP", "10000"))
 
 # ---------------------------------------------------------------------------
 # API response cache (indexer/cache.py; in-process, one per uvicorn worker)
@@ -141,6 +146,18 @@ API_RATE_LIMIT_ADDRESS_STATUS_PER_MIN = int(
 API_TRUSTED_PROXIES = os.getenv("API_TRUSTED_PROXIES", "")
 
 # ---------------------------------------------------------------------------
+# API CORS (indexer/api.py)
+# ---------------------------------------------------------------------------
+# Comma-separated origins allowed to read API responses from browser code,
+# e.g. "https://dashboard.example,https://staging.example". "*" (default)
+# allows any origin. The API uses no cookies or auth, so credentials are never
+# allowed. Empty = no cross-origin access. With a list, also edit the
+# $btcq_cors_origin map in deploy/nginx.conf.example (its 429 page answers *).
+API_CORS_ORIGINS = [
+    o.strip() for o in os.getenv("API_CORS_ORIGINS", "*").split(",") if o.strip()
+]
+
+# ---------------------------------------------------------------------------
 # Indexer tuning
 # ---------------------------------------------------------------------------
 # Blocks per catch-up chunk when using process_range (RPC mode)
@@ -159,7 +176,11 @@ RECONNECT_DELAY = float(os.getenv("RECONNECT_DELAY", "5.0"))
 # ---------------------------------------------------------------------------
 # Indexer flags
 # ---------------------------------------------------------------------------
-# Index UTXOs (True) or full TXOs (False)
+# 1 = bootstrap the utxos table from a UTXO dump file (read_utxo() in main.py)
+# and exit; no blocks are processed. It does not change what is stored: block
+# processing deletes spent outputs from utxos whatever this is set to, so
+# utxos only ever holds unspent outputs. Whether an address has ever spent is
+# recorded only in address_status.reused.
 IS_UTXO = bool(int(os.getenv("IS_UTXO", "0")))
 # Recalculate stats from DB and exit (no block processing)
 IS_RECALC = bool(int(os.getenv("IS_RECALC", "0")))
