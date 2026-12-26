@@ -1,6 +1,12 @@
+import os
 import sys
 
 import pytest
+
+# There are no default passwords (indexer/config.py), and importing indexer.api
+# fails without API_DB_PASS. Unit tests never connect, so any value will do.
+os.environ["DB_PASS"] = os.environ.get("DB_PASS") or "test-indexer"
+os.environ["API_DB_PASS"] = os.environ.get("API_DB_PASS") or "test-api"
 
 
 @pytest.fixture(autouse=True)

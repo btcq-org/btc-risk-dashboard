@@ -36,6 +36,9 @@ API_POOL_SETTINGS = dict(
     application_name="btcq-api",
 )
 
+# The API only reads, so it connects as the SELECT-only role, never as the indexer role.
+db.use_credentials(config.API_DB_USER, config.API_DB_PASS, password_env="API_DB_PASS")
+
 # Configure (without connecting) as soon as the API is imported, so that even a
 # pool created lazily by get_db_cursor() -- e.g. with `uvicorn --lifespan off`
 # or when mounted under an app that doesn't forward lifespan events -- gets the

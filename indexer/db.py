@@ -5,7 +5,7 @@ calls it with no arguments; the API calls it from its FastAPI lifespan) or on
 the first ``get_db_cursor()``. Importing this module does not open any
 connection. ``configure()`` sets the pool settings without connecting, so a
 process (like the API) can make sure even a lazily created pool uses its
-settings.
+settings. ``use_credentials()`` does the same for the role it connects as.
 """
 
 import logging
@@ -26,8 +26,12 @@ logger = logging.getLogger(__name__)
 DB_HOST = config.DB_HOST
 DB_PORT = config.DB_PORT
 DB_NAME = config.DB_NAME
-DB_USER = config.DB_USER
-DB_PASS = config.DB_PASS
+
+# Credentials used when the pool is created. The indexer uses DB_USER/DB_PASS;
+# the API switches to the read-only role with use_credentials() before connecting.
+_user = config.DB_USER
+_password = config.DB_PASS
+_password_env = "DB_PASS"  # named in the error when the password is missing
 
 # Defaults are the indexer's settings: same pool size as before (1..20), no
 # statement timeout, read-write. The API overrides them via configure().
@@ -286,18 +290,40 @@ def configure(
         )
 
 
+def _missing_password(password_env):
+    return RuntimeError(
+        f"{password_env} is not set. Set it in the environment or .env "
+        "(there is no default password)."
+    )
+
+
+def use_credentials(user, password, password_env="DB_PASS"):
+    """Select the role the pool connects as. Must be called before the pool is created."""
+    global _user, _password, _password_env
+    with _lock:
+        if _pool is not None:
+            raise RuntimeError(
+                "use_credentials() must be called before the connection pool is created"
+            )
+        if not password:
+            raise _missing_password(password_env)
+        _user, _password, _password_env = user, password, password_env
+
+
 def _create_pool():
     """Create the pool from _settings if needed and return it. Holds _lock."""
     global _pool
     with _lock:
         if _pool is None:
+            if not _password:
+                raise _missing_password(_password_env)
             s = _settings
             connect_kwargs = dict(
                 host=DB_HOST,
                 port=DB_PORT,
                 dbname=DB_NAME,
-                user=DB_USER,
-                password=DB_PASS,
+                user=_user,
+                password=_password,
                 connect_timeout=config.DB_CONNECT_TIMEOUT,
                 application_name=s["application_name"],
                 **_KEEPALIVE_KWARGS,

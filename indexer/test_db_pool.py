@@ -585,3 +585,40 @@ def test_time_spent_waiting_for_a_slot_counts(recorded_connect):
         holder.join(5)
     assert errors == []
     assert recorded_connect == [4, 3]
+
+
+@pytest.fixture
+def restore_credentials(monkeypatch):
+    for name in ("_user", "_password", "_password_env"):
+        monkeypatch.setattr(db, name, getattr(db, name))
+
+
+def test_api_pool_uses_read_only_role_and_session_limits(
+    fake_connect, restore_credentials
+):
+    db.use_credentials("api_ro", "secret", password_env="API_DB_PASS")
+    db.configure(options="-c statement_timeout=1")
+    with db.get_db_cursor():
+        pass
+    kwargs = fake_connect[0].kwargs
+    assert (kwargs["user"], kwargs["password"]) == ("api_ro", "secret")
+    assert kwargs["options"] == "-c statement_timeout=1"
+
+
+def test_missing_password_refuses_to_connect(
+    fake_connect, restore_credentials, monkeypatch
+):
+    with pytest.raises(RuntimeError, match="API_DB_PASS is not set"):
+        db.use_credentials("api_ro", None, password_env="API_DB_PASS")
+    monkeypatch.setattr(db, "_password", None)
+    with pytest.raises(RuntimeError, match="DB_PASS is not set"):
+        db.init_pool()
+    assert fake_connect == []
+
+
+def test_use_credentials_after_pool_creation_is_rejected(
+    fake_connect, restore_credentials
+):
+    db.init_pool()
+    with pytest.raises(RuntimeError, match="before the connection pool"):
+        db.use_credentials("api_ro", "secret")
