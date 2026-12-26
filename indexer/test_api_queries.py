@@ -1055,8 +1055,17 @@ def _overview(fake, client, block_stats):
     cur = fake(
         {
             r"AS latest_block_height": [block_stats] if block_stats else [],
-            r"FROM stats": [{"key": "total_utxo", "value": 5}],
-            r"FROM utxos": [{"address_count": 12}],
+            r"FROM stats": [
+                {"key": "total_utxo", "value": 5},
+                {"key": "scanned_blocks", "value": 901},
+                {"key": "total_balance_sat", "value": 70},
+                {"key": "P2WPKH_count", "value": 2},
+                {"key": "P2WPKH_balance_sat", "value": 70},
+                {"key": "OP_RETURN_count", "value": 2},
+                {"key": "nonstandard_count", "value": 1},
+            ],
+            r"FROM address_stats": [{"address_count": 345}],
+            r"FROM utxos": [{"latest_block_address_count": 12}],
         }
     )
     return cur, client.get("/stats/overview").json()
@@ -1066,7 +1075,8 @@ def test_overview_reads_counter_and_latest_block_in_one_statement(fake, client):
     cur, body = _overview(fake, client, BLOCK_STATS)
     assert body["scanned_blocks"] == 901
     assert body["utxo_count"] == 5
-    assert body["address_count"] == 12
+    assert body["address_count"] == 345
+    assert body["latest_block_address_count"] == 12
     assert body["latest_block"] == {"height": 900, "hash": "00ab", "scanned_at": "t"}
 
     # One snapshot for both values: the counter (with its COUNT fallback) and
@@ -1091,8 +1101,23 @@ def test_overview_empty_database(fake, client):
         cur, body = _overview(fake, client, block_stats)
         assert body["scanned_blocks"] == 0
         assert body["latest_block"] is None
-        assert body["address_count"] == 0
+        assert body["latest_block_address_count"] == 0
         assert not any("COUNT(DISTINCT" in s for s in cur.sql())
+
+
+def test_overview_counts_every_script_type(fake, client):
+    _, body = _overview(fake, client, BLOCK_STATS)
+    assert body["script_type_counts"] == {
+        "P2WPKH": 2,
+        "OP_RETURN": 2,
+        "nonstandard": 1,
+    }
+
+
+def test_overview_never_counts_address_status(fake, client):
+    """It is the largest table; the total comes from address_stats."""
+    cur, _ = _overview(fake, client, BLOCK_STATS)
+    assert not any("address_status" in s for s in cur.sql())
 
 
 # --------------------------------------------------------------------------
