@@ -3,11 +3,12 @@ kind: Service
 metadata:
     name: bitcoind-rpc
 spec:
-  type: NodePort
+  # Reachable only from inside the cluster. Don't change this to NodePort, which
+  # exposes RPC on every node; use `kubectl port-forward` from a host.
+  type: ClusterIP
   selector:
     app: bitcoind-testnet
   ports:
   - name: rpc
     port: 18332
     targetPort: 18332
-    nodePort: 30032

@@ -20,11 +20,27 @@ NETWORKS = {
 }
 NETWORK = os.getenv("NETWORK") or "mainnet"
 
-RPC_USER = os.getenv("RPC_USER", "admin")
-RPC_PASSWORD = os.getenv("RPC_PASSWORD", "pass")
+# No defaults: the indexer refuses to start until both are set.
+RPC_USER = os.getenv("RPC_USER") or None
+RPC_PASSWORD = os.getenv("RPC_PASSWORD") or None
 RPC_HOST = os.getenv("RPC_HOST", "127.0.0.1")
 RPC_PORT = int(os.getenv("RPC_PORT", "18332"))
 RPC_URL = f"http://{RPC_HOST}:{RPC_PORT}/"
+
+
+def require_rpc_credentials():
+    """Exit unless RPC_USER and RPC_PASSWORD are set."""
+    missing = [
+        name
+        for name, value in (("RPC_USER", RPC_USER), ("RPC_PASSWORD", RPC_PASSWORD))
+        if not value
+    ]
+    if missing:
+        raise SystemExit(
+            f"Fatal: {' and '.join(missing)} not set. There are no default RPC "
+            'credentials; see "Bitcoin RPC credentials" in README.md.'
+        )
+
 
 # Block source: 'rpc' (Bitcoin Core RPC) or 'blk' (read from blk*.dat files)
 BLOCK_SOURCE = os.getenv("BLOCK_SOURCE", "blk").lower()

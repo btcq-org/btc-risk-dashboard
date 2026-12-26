@@ -803,6 +803,8 @@ def main():
     print("Address Processing Script")
     print("=" * 70)
 
+    config.require_rpc_credentials()
+
     # Initialize database pool, under its own name so that the check for a
     # running indexer doesn't find this process.
     db.init_pool(application_name="btcq-address")

@@ -3,10 +3,13 @@ import sys
 
 import pytest
 
-# There are no default passwords (indexer/config.py), and importing indexer.api
-# fails without API_DB_PASS. Unit tests never connect, so any value will do.
+# There are no default passwords (indexer/config.py): importing indexer.api fails
+# without API_DB_PASS, and the indexer doesn't start without RPC credentials.
+# Unit tests never connect, so any value will do.
 os.environ["DB_PASS"] = os.environ.get("DB_PASS") or "test-indexer"
 os.environ["API_DB_PASS"] = os.environ.get("API_DB_PASS") or "test-api"
+os.environ["RPC_USER"] = os.environ.get("RPC_USER") or "test-user"
+os.environ["RPC_PASSWORD"] = os.environ.get("RPC_PASSWORD") or "test-password"
 
 
 @pytest.fixture(autouse=True)
