@@ -54,9 +54,9 @@ GENESIS_BLOCK = bytes.fromhex(
 MAINNET_MAGIC = bytes.fromhex("f9beb4d9")
 
 
-def _blk_record(block: bytes) -> bytes:
+def _blk_record(block: bytes, magic: bytes = MAINNET_MAGIC) -> bytes:
     """One blk*.dat record: magic, little-endian size, block bytes."""
-    return MAINNET_MAGIC + struct.pack("<I", len(block)) + block
+    return magic + struct.pack("<I", len(block)) + block
 
 
 def _parse(raw: bytes, xor_key: bytes):
@@ -96,6 +96,15 @@ def _check_genesis(blk, rpc_block, data):
 
 def test_genesis_block_plain():
     _check_genesis(*_parse(_blk_record(GENESIS_BLOCK), xor_key=bytes(8)))
+
+
+@pytest.mark.parametrize(
+    "magic", ["f9beb4d9", "0b110907", "1c163f28", "0a03cf40", "fabfb5da"]
+)
+def test_network_magics_are_known(magic):
+    """An unknown magic without an xor.dat is taken for obfuscated data."""
+    raw = _blk_record(GENESIS_BLOCK, bytes.fromhex(magic))
+    _check_genesis(*_parse(raw, xor_key=None))
 
 
 def test_genesis_block_xor_obfuscated():

@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from indexer import range_processor
+from indexer import block_reader, config, range_processor
 from indexer.block_data import _extract_block_data
 from indexer.block_reader import BLKFileReader, RPCBlockReader
 from indexer.test_block_gaps import FakeDB, install_fake_db
@@ -64,17 +64,29 @@ def rpc(rpc_blocks):
 
 
 @pytest.fixture
-def blk_reader(rpc, tmp_path):
+def open_blk_reader(rpc, tmp_path):
+    """Open a BLKFileReader on a copy of the fixture's blocks directory."""
     # A copy, because LevelDB writes to the index directory when it opens it
     blocks_dir = tmp_path / "blocks"
     shutil.copytree(TESTDATA / "blocks", blocks_dir)
-    rpc_call, rpc_batch_call = rpc
-    reader = BLKFileReader(
-        str(blocks_dir), rpc_call=rpc_call, rpc_batch_call=rpc_batch_call
-    )
-    yield reader
-    if reader._index_db is not None:
-        reader._index_db.close()
+    opened = []
+
+    def open_reader(rpc_call=rpc[0], **kwargs):
+        reader = BLKFileReader(
+            str(blocks_dir), rpc_call=rpc_call, rpc_batch_call=rpc[1], **kwargs
+        )
+        opened.append(reader)
+        return reader
+
+    yield open_reader
+    for reader in opened:
+        if reader._index_db is not None:
+            reader._index_db.close()
+
+
+@pytest.fixture
+def blk_reader(open_blk_reader):
+    return open_blk_reader()
 
 
 @pytest.fixture
@@ -151,3 +163,43 @@ def test_range_processor_indexes_the_chain(readers, source, monkeypatch, rpc_blo
     assert stats["total_balance_sat"] == sum(unspent.values())
     assert stats["OP_RETURN_count"] == 116
     assert stats["nonstandard_count"] == 2
+
+
+@pytest.fixture
+def no_file_scans(monkeypatch):
+    def scan(blk_file, **kwargs):
+        raise AssertionError(f"scanned {blk_file}")
+
+    # _find_block_by_hash() catches errors from a scan, so the block is then
+    # missing from the result
+    monkeypatch.setattr(block_reader, "read_blk_file", scan)
+
+
+def _fetched(reader):
+    return sorted(reader.fetch_blocks(list(range(TIP + 1))))
+
+
+def test_block_index_is_used_on_any_network(open_blk_reader, no_file_scans):
+    """The genesis hash comes from the node, whatever NETWORK says (#2)."""
+    assert config.NETWORK != "regtest"
+    assert _fetched(open_blk_reader()) == list(range(TIP + 1))
+
+
+def _rpc_down(method, params=None):
+    raise ConnectionError("connection refused")
+
+
+@pytest.mark.parametrize("rpc_call", [None, _rpc_down])
+def test_block_index_is_used_when_the_node_cannot_be_asked(
+    open_blk_reader, no_file_scans, monkeypatch, rpc_call
+):
+    monkeypatch.setattr(config, "NETWORK", "regtest")
+    assert _fetched(open_blk_reader(rpc_call)) == list(range(TIP + 1))
+
+
+def test_index_of_another_network_is_not_used(open_blk_reader):
+    reader = open_blk_reader(
+        lambda method, params: block_reader.GENESIS_HASHES["mainnet"]
+    )
+    assert not reader._block_index_works
+    assert _fetched(reader) == list(range(TIP + 1))  # by scanning the files

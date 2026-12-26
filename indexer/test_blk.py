@@ -33,11 +33,30 @@ except ImportError:
 MAINNET_MAGIC_LE = 0xD9B4BEF9  # 0xf9beb4d9 stored as little-endian
 TESTNET_MAGIC_LE = 0x0709110B  # 0x0b110907 stored as little-endian
 REGTEST_MAGIC_LE = 0xDAB5BFFA  # 0xfabfb5da stored as little-endian
+TESTNET4_MAGIC_LE = 0x283F161C  # 0x1c163f28 stored as little-endian
+SIGNET_MAGIC_LE = 0x40CF030A  # 0x0a03cf40 (default signet) stored as little-endian
 
 # Also check the raw values (in case bytes are in different order)
 MAINNET_MAGIC_RAW = 0xF9BEB4D9
 TESTNET_MAGIC_RAW = 0x0B110907
 REGTEST_MAGIC_RAW = 0xFABFB5DA
+TESTNET4_MAGIC_RAW = 0x1C163F28
+SIGNET_MAGIC_RAW = 0x0A03CF40
+
+KNOWN_MAGICS_LE = (
+    MAINNET_MAGIC_LE,
+    TESTNET_MAGIC_LE,
+    REGTEST_MAGIC_LE,
+    TESTNET4_MAGIC_LE,
+    SIGNET_MAGIC_LE,
+)
+KNOWN_MAGICS_RAW = (
+    MAINNET_MAGIC_RAW,
+    TESTNET_MAGIC_RAW,
+    REGTEST_MAGIC_RAW,
+    TESTNET4_MAGIC_RAW,
+    SIGNET_MAGIC_RAW,
+)
 
 
 def read_varint(f) -> int:
@@ -235,18 +254,14 @@ def read_block(
     magic_bytes_be = struct.unpack(">I", magic_bytes_raw)[0]
 
     # Check if this matches known magic bytes
-    valid_magic = magic_bytes in [
-        MAINNET_MAGIC_LE,
-        TESTNET_MAGIC_LE,
-        REGTEST_MAGIC_LE,
-    ] or magic_bytes_be in [MAINNET_MAGIC_RAW, TESTNET_MAGIC_RAW, REGTEST_MAGIC_RAW]
+    valid_magic = magic_bytes in KNOWN_MAGICS_LE or magic_bytes_be in KNOWN_MAGICS_RAW
 
     # Magic bytes might also be obfuscated - try deobfuscating if we have a key
     # Use actual file offset so multi-block files deobfuscate correctly
     if xor_key is not None and not valid_magic:
         deobfuscated_magic = apply_xor(magic_bytes_raw, xor_key, offset=magic_pos)
         deobfuscated_value = struct.unpack("<I", deobfuscated_magic)[0]
-        if deobfuscated_value in [MAINNET_MAGIC_LE, TESTNET_MAGIC_LE, REGTEST_MAGIC_LE]:
+        if deobfuscated_value in KNOWN_MAGICS_LE:
             magic_bytes_raw = deobfuscated_magic
             magic_bytes = deobfuscated_value
             valid_magic = True
@@ -281,13 +296,10 @@ def read_block(
 
         # Check if deobfuscated value matches expected magic (try both normal and reversed)
         magic_matches = (
-            deobfuscated_value in [MAINNET_MAGIC_LE, TESTNET_MAGIC_LE, REGTEST_MAGIC_LE]
-            or deobfuscated_value_be
-            in [MAINNET_MAGIC_RAW, TESTNET_MAGIC_RAW, REGTEST_MAGIC_RAW]
-            or deobfuscated_value_rev
-            in [MAINNET_MAGIC_LE, TESTNET_MAGIC_LE, REGTEST_MAGIC_LE]
-            or deobfuscated_value_rev_be
-            in [MAINNET_MAGIC_RAW, TESTNET_MAGIC_RAW, REGTEST_MAGIC_RAW]
+            deobfuscated_value in KNOWN_MAGICS_LE
+            or deobfuscated_value_be in KNOWN_MAGICS_RAW
+            or deobfuscated_value_rev in KNOWN_MAGICS_LE
+            or deobfuscated_value_rev_be in KNOWN_MAGICS_RAW
         )
 
         # Use the detected key regardless of validation (Bitcoin Core v28 format may vary)
