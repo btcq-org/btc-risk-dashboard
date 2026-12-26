@@ -6,7 +6,7 @@ Used by range_processor, main, and tests so tests can run without PostgreSQL.
 from collections import defaultdict
 from typing import Dict, Callable, Optional
 
-from .utils import detect_script_type, address_from_vout
+from .utils import detect_script_type, address_from_vout, btc_to_sat
 
 # BIP30: the only two coinbase transactions that reuse the txid of an earlier,
 # still-unspent coinbase (mainnet). Bitcoin Core lets the second copy overwrite
@@ -69,8 +69,7 @@ def _extract_block_data(
         for idx, v in enumerate(tx.get("vout", [])):
             spk = v.get("scriptPubKey", {})
             address = address_from_vout(v)
-            value_btc = float(v.get("value", 0))
-            value_sat = int(value_btc * 100_000_000)
+            value_sat = btc_to_sat(v.get("value", 0))
             script_type = detect_script_type(spk)
             vout_rows.append(
                 (

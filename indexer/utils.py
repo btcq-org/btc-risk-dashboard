@@ -2,6 +2,18 @@ from typing import Optional, Dict, Any
 
 from pycoin.symbols.btc import network
 
+SATS_PER_BTC = 100_000_000
+
+
+def btc_to_sat(value_btc: float) -> int:
+    """Convert a BTC amount (as in Bitcoin Core's RPC JSON) to satoshis.
+
+    Rounds, because most BTC amounts have no exact float: 0.29 * 100_000_000 is
+    28999999.999999996, and int() alone would lose a satoshi. The error stays
+    well below half a satoshi up to 21M BTC, so the result is exact.
+    """
+    return round(value_btc * SATS_PER_BTC)
+
 
 def detect_script_type(spk: Dict[str, Any]) -> Optional[str]:
     """Detect scriptPubKey type for common and rare types."""
