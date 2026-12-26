@@ -141,3 +141,15 @@ After bootstrapping from a UTXO dump, `python -m indexer.address` fills in the b
 indexer stopped. It can be run again safely: the P2PK scan (`p2pk_status`) continues after the last block it
 saved. The first run after upgrading from a version that didn't record this empties `p2pk_status` and scans
 again from block 1, which also corrects balances that earlier runs counted more than once.
+
+## Correcting old OP_RETURN and placeholder rows
+
+Older versions stored OP_RETURN outputs as `nonstandard` in BLK mode, and stored placeholder text such as
+`(nulldata …)` or `???` as the address of outputs that have none. Newly indexed blocks are right; to correct
+existing rows, the statistics and the address counts, stop the indexer, then run as the `indexer` role:
+
+```bash
+psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U indexer -d postgres -f scripts/repair_output_types.sql
+```
+
+It is one transaction, scans all of `utxos` and `address_status`, and can be run again safely.

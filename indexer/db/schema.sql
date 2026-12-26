@@ -72,6 +72,11 @@ DROP MATERIALIZED VIEW IF EXISTS address_stats CASCADE;
 DROP MATERIALIZED VIEW IF EXISTS address_status CASCADE;
 DROP VIEW IF EXISTS address_status CASCADE;
 
+-- One row per address that ever appeared, kept after its balance drops to 0:
+-- "reused" is the only record that the address has spent, and so that its public
+-- key is on-chain. Were the row removed, an address funded again later would
+-- come back as reused = false and be reported as not at risk. Outputs without
+-- an address (OP_RETURN, bare multisig, unknown scripts) have no row.
 CREATE TABLE IF NOT EXISTS address_status (
     address TEXT NOT NULL,
     script_pub_type TEXT NOT NULL,
