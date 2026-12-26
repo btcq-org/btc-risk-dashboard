@@ -67,6 +67,19 @@ API_STATEMENT_TIMEOUT_MS = int(os.getenv("API_STATEMENT_TIMEOUT_MS", "5000"))
 API_IDLE_TX_TIMEOUT_MS = int(os.getenv("API_IDLE_TX_TIMEOUT_MS", "10000"))
 
 # ---------------------------------------------------------------------------
+# API query limits (indexer/api.py only)
+# ---------------------------------------------------------------------------
+# Largest `offset` /address/status accepts (larger -> 400). OFFSET n reads and
+# discards n rows, so deep pages cost as much as reading that many rows.
+API_MAX_OFFSET = int(os.getenv("API_MAX_OFFSET", "10000"))
+# /address/status with filters counts at most this many matching rows; at the
+# cap, `total` is a lower bound and `total_is_estimate` is true.
+API_COUNT_CAP = int(os.getenv("API_COUNT_CAP", "10000"))
+# /search counts at most this many UTXOs per address; at the cap,
+# `utxo_count_capped` is true.
+API_UTXO_COUNT_CAP = int(os.getenv("API_UTXO_COUNT_CAP", "100000"))
+
+# ---------------------------------------------------------------------------
 # Indexer tuning
 # ---------------------------------------------------------------------------
 # Blocks per catch-up chunk when using process_range (RPC mode)

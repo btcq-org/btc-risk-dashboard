@@ -18,7 +18,7 @@ from .test_blk import ShutdownRequested
 try:
     from .main import (
         bulk_insert_utxos_copy,
-        bulk_insert_block_log_copy,
+        insert_block_log,
         bulk_delete_utxos,
         update_address_status_with_vout_balance,
         update_address_status_with_vin_balance,
@@ -29,7 +29,7 @@ try:
 except ImportError:
     # Fallback if main.py is not available
     bulk_insert_utxos_copy = None
-    bulk_insert_block_log_copy = None
+    insert_block_log = None
     bulk_delete_utxos = None
     update_address_status_with_vout_balance = None
     update_address_status_with_vin_balance = None
@@ -58,7 +58,7 @@ def process_range(
     # Verify database functions are available
     if (
         bulk_insert_utxos_copy is None
-        or bulk_insert_block_log_copy is None
+        or insert_block_log is None
         or bulk_delete_utxos is None
         or update_address_status_with_vout_balance is None
         or update_address_status_with_vin_balance is None
@@ -239,7 +239,8 @@ def process_range(
                     print(
                         f"[Chunk {chunk_start}-{chunk_end}] Inserting {block_count} block_log entries using COPY..."
                     )
-                    bulk_insert_block_log_copy(cur, block_vals)
+                    # Also adds them to stats.scanned_blocks, in this transaction
+                    insert_block_log(cur, block_vals)
                     block_log_time = time.time() - block_log_start
                     print(
                         f"[Chunk {chunk_start}-{chunk_end}] Inserted {block_count} block_log entries in {block_log_time:.3f}s"
