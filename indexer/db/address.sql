@@ -18,3 +18,8 @@ CREATE TABLE IF NOT EXISTS p2pk_status (
     balance_sat BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (address)
 );
+
+-- How far p2pk_status has been filled (P2PK_SCANNED_KEY in address.py). This file
+-- only runs when p2pk_status doesn't exist, so progress left from a dropped table
+-- must go, or the new one would miss those blocks.
+DELETE FROM stats WHERE key = 'p2pk_scanned_through';

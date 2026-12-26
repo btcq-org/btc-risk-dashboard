@@ -138,4 +138,6 @@ It is one transaction: it refuses to run while the indexer is connected, and rol
 don't match the unspent outputs. The API can stay up, but may serve cached values for up to a couple of minutes.
 
 After bootstrapping from a UTXO dump, `python -m indexer.address` fills in the balances. It also needs the
-indexer stopped.
+indexer stopped. It can be run again safely: the P2PK scan (`p2pk_status`) continues after the last block it
+saved. The first run after upgrading from a version that didn't record this empties `p2pk_status` and scans
+again from block 1, which also corrects balances that earlier runs counted more than once.
