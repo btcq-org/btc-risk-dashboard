@@ -90,22 +90,14 @@ def blk_reader(open_blk_reader):
 
 
 @pytest.fixture
-def readers(rpc, blk_reader):
+def readers(rpc, blk_reader, monkeypatch):
+    monkeypatch.setattr(config, "NETWORK", "regtest")
     rpc_call, rpc_batch_call = rpc
     return {"rpc": RPCBlockReader(rpc_batch_call, rpc_call), "blk": blk_reader}
 
 
-def _comparable(data):
-    """Extracted block data without the address text: BLK mode writes mainnet
-    addresses on every network, so on regtest only having one can be compared."""
-    vouts = [
-        (txid, n, address is not None, *rest)
-        for txid, n, address, *rest in data["vout_rows"]
-    ]
-    return {**data, "vout_rows": vouts}
-
-
 def test_blk_and_rpc_extract_the_same(readers):
+    """Addresses included: those in RPC mode are Core's own (except for P2PK)."""
     heights = list(range(TIP + 1))
     rpc_blocks = readers["rpc"].fetch_blocks(heights)
     blk_blocks = readers["blk"].fetch_blocks(heights)
@@ -118,7 +110,7 @@ def test_blk_and_rpc_extract_the_same(readers):
         )
         from_rpc = _extract_block_data(rpc_blocks[h], h, block_hash)
         from_blk = _extract_block_data(blk_blocks[h], h, block_hash)
-        assert _comparable(from_blk) == _comparable(from_rpc)
+        assert from_blk == from_rpc
         types.update(from_blk["stats"]["type_counts"])
     assert types == OUTPUTS
 
@@ -133,7 +125,7 @@ def test_only_real_addresses_are_stored(readers, source):
             if address is None:
                 without_address[script_type] += 1
             else:
-                assert address.isalnum(), address[:80]
+                assert address.startswith(("m", "n", "2", "bcrt1")), address[:80]
     assert without_address == Counter(OP_RETURN=116, nonstandard=2, P2MS=1)
 
 

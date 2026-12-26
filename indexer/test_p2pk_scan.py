@@ -311,6 +311,8 @@ def test_job_finishes_other_steps_then_reports_failure(monkeypatch):
     monkeypatch.setattr(db, "shutdown_pool", lambda: steps.append("shutdown"))
     for name in (
         "schema_init",
+        "check_node_network",
+        "check_address_encoding",
         "calculate_addresses_from_utxos",
         "calculate_address_stats",
         "get_biggest_and_oldest_address",

@@ -1,6 +1,8 @@
+import importlib
+from functools import lru_cache
 from typing import Optional, Dict, Any
 
-from pycoin.symbols.btc import network
+from . import config
 
 SATS_PER_BTC = 100_000_000
 
@@ -48,8 +50,31 @@ def detect_script_type(spk: Dict[str, Any]) -> Optional[str]:
     return script_type_map.get(t, "nonstandard")
 
 
+# pycoin networks for config.NETWORK. Testnet, testnet4 and signet share
+# their address encodings (m/n, 2, tb1); regtest differs in bech32 (bcrt1).
+_PYCOIN_NETWORK_SYMBOLS = {
+    "mainnet": "btc",
+    "testnet": "xtn",
+    "testnet4": "xtn",
+    "signet": "xtn",
+    "regtest": "xrt",
+}
+
+
+@lru_cache(maxsize=None)
+def pycoin_network(name: str):
+    """The pycoin network for a config.NETWORK value, or None if unknown."""
+    symbol = _PYCOIN_NETWORK_SYMBOLS.get(name)
+    if symbol is None:
+        return None
+    return importlib.import_module(f"pycoin.symbols.{symbol}").network
+
+
 def script_address(script: bytes) -> Optional[str]:
-    """The (mainnet) address of an output script, or None if it has none.
+    """The address of an output script on config.NETWORK, or None if it has none.
+
+    The same text as Bitcoin Core's, except for P2PK outputs: Core gives them
+    no address, here they get the P2PKH address of their key.
 
     pycoin returns placeholder text instead of None: "(nulldata <hex>)" for
     OP_RETURN and "???" for bare multisig and unknown scripts. Stored as
@@ -57,7 +82,7 @@ def script_address(script: bytes) -> Optional[str]:
     unrelated outputs together, and fail the whole block once the text is too
     long for the primary key index (an OP_RETURN of a few kB).
     """
-    address = network.address.for_script(script)
+    address = pycoin_network(config.NETWORK).address.for_script(script)
     if not address or address.startswith("(") or "?" in address:
         return None
     return str(address)
@@ -233,27 +258,6 @@ def get_script_type(script_hex: str, address: str) -> str:
     return "unknown"
 
 
-# pycoin networks for config.NETWORK. Testnet, testnet4 and signet share
-# their address encodings (m/n, 2, tb1); regtest differs in bech32 (bcrt1).
-_PYCOIN_NETWORK_SYMBOLS = {
-    "mainnet": "btc",
-    "testnet": "xtn",
-    "testnet4": "xtn",
-    "signet": "xtn",
-    "regtest": "xrt",
-}
-
-
-def pycoin_network(name: str):
-    """The pycoin network for a config.NETWORK value, or None if unknown."""
-    import importlib
-
-    symbol = _PYCOIN_NETWORK_SYMBOLS.get(name)
-    if symbol is None:
-        return None
-    return importlib.import_module(f"pycoin.symbols.{symbol}").network
-
-
 def _key_hash(net, address: str) -> Optional[bytes]:
     try:
         script = net.contract.for_address(address)
@@ -291,12 +295,8 @@ def key_hash_addresses(address: str, network_name: str = "mainnet"):
 
     P2PKH, P2WPKH and P2SH-wrapped P2WPKH all commit to the same 20-byte
     hash160 of a (compressed) public key, so when any of them reveals the key
-    it is revealed for all of them. The indexer stores the address Bitcoin
-    Core reports (``address_from_vout``), in the configured network's
-    encoding, but falls back to pycoin's mainnet encoding when there is none:
-    for every P2PK output (stored under its key's mainnet P2PKH address) and
-    for every output in BLK mode. On a non-mainnet network both encodings are
-    therefore returned.
+    it is revealed for all of them. P2PK outputs, which have no address of
+    their own, are stored under their key's P2PKH address (``script_address``).
 
     Returns ``{"addresses": {address: kind}, "p2pk_host": address}``, where
     kind is P2PKH, P2WPKH or P2SH-P2WPKH (the input address among them) and
@@ -304,16 +304,10 @@ def key_hash_addresses(address: str, network_name: str = "mainnet"):
     address is not P2PKH or P2WPKH (a P2SH or P2WSH address hides its script,
     a P2TR address holds a tweaked key) or the network is unknown.
     """
-    configured = pycoin_network(network_name)
-    if configured is None:
-        return None
-    key_hash = _key_hash(configured, address)
-    if key_hash is None and configured is not network:
-        key_hash = _key_hash(network, address)  # stored by the mainnet fallback
+    net = pycoin_network(network_name)
+    key_hash = _key_hash(net, address) if net else None
     if key_hash is None:
         return None
-    addresses = _key_hash_encodings(configured, key_hash)
-    fallback = _key_hash_encodings(network, key_hash)
-    addresses.update(fallback)
-    p2pk_host = next(a for a, kind in fallback.items() if kind == "P2PKH")
+    addresses = _key_hash_encodings(net, key_hash)
+    p2pk_host = next(a for a, kind in addresses.items() if kind == "P2PKH")
     return {"addresses": addresses, "p2pk_host": p2pk_host}

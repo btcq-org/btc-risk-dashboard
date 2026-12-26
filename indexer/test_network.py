@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -97,3 +98,41 @@ def test_default_blocks_dir(env, network, blocks_dir):
         check=True,
     ).stdout.split()
     assert out == [network, os.path.expanduser(blocks_dir)]
+
+
+class FakeAddressStatus:
+    def __init__(self, row):
+        self.row, self.sql = row, []
+
+    def execute(self, sql, params=None):
+        self.sql.append(sql)
+
+    def fetchone(self):
+        return self.row
+
+
+def _use_address_status(monkeypatch, row):
+    cur = FakeAddressStatus(row)
+
+    @contextmanager
+    def get_db_cursor(cursor_factory=None):
+        yield cur
+
+    monkeypatch.setattr(main.db, "get_db_cursor", get_db_cursor)
+    return cur
+
+
+def test_old_test_network_database_is_refused(monkeypatch):
+    monkeypatch.setattr(main, "NETWORK", "testnet4")
+    _use_address_status(monkeypatch, None)
+    main.check_address_encoding()
+    _use_address_status(monkeypatch, ("1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",))
+    with pytest.raises(RuntimeError, match="Index it again"):
+        main.check_address_encoding()
+
+
+def test_mainnet_database_is_not_scanned(monkeypatch):
+    monkeypatch.setattr(main, "NETWORK", "mainnet")
+    cur = _use_address_status(monkeypatch, ("1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",))
+    main.check_address_encoding()
+    assert cur.sql == []
