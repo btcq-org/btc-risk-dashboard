@@ -24,7 +24,7 @@ from . import config
 from . import db
 from .block_data import BIP30_DUPLICATE_COINBASES
 from .main import rpc_batch_call, RPCBatchError
-from .utils import detect_script_type, address_from_vout
+from .utils import detect_script_type, address_from_vout, btc_to_sat
 
 DB_PAGE_ROWS = config.DB_PAGE_ROWS
 
@@ -550,10 +550,7 @@ def track_p2pk_addresses_from_blocks(
 
                                 if p2pk_address:
                                     # Get the value from prevout (this is being spent, so negative)
-                                    prevout_value = prevout.get("value", 0)
-                                    # Convert from BTC to satoshis if needed
-                                    if isinstance(prevout_value, float):
-                                        prevout_value = int(prevout_value * 100000000)
+                                    prevout_value = btc_to_sat(prevout.get("value", 0))
 
                                     # Track in p2pk_addresses: subtract value (negative) and mark as reused
                                     if p2pk_address not in p2pk_addresses:
@@ -596,10 +593,7 @@ def track_p2pk_addresses_from_blocks(
                         continue
 
                     # Get the value from this output
-                    value_sat = vout.get("value", 0)
-                    # Convert from BTC to satoshis if needed (Bitcoin Core RPC returns BTC)
-                    if isinstance(value_sat, float):
-                        value_sat = int(value_sat * 100000000)
+                    value_sat = btc_to_sat(vout.get("value", 0))
 
                     # Extract address from the scriptPubKey
                     address = address_from_vout(vout)
