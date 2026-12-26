@@ -14,6 +14,7 @@ fake that keeps the two properties the bug depends on:
 Run:
   pytest indexer/test_block_gaps.py -v
 """
+
 import copy
 from contextlib import contextmanager
 from unittest import mock
@@ -36,8 +37,8 @@ BIP30 = {height: txid for height, txid in BIP30_DUPLICATE_COINBASES}  # 91842, 9
 # ---------------------------------------------------------------------------
 class FakeDB:
     def __init__(self):
-        self.utxos = {}          # (txid, vout) -> (address, value_sat, script_type)
-        self.block_log = set()   # heights
+        self.utxos = {}  # (txid, vout) -> (address, value_sat, script_type)
+        self.block_log = set()  # heights
 
     def max_height(self):
         return max(self.block_log) if self.block_log else None
@@ -93,12 +94,14 @@ def install_fake_db(monkeypatch, fdb):
         for height, _hash, _ts in rows:
             fdb.block_log.add(height)
 
-    noop = lambda *a, **k: None
+    def noop(*a, **k):
+        return None
+
     monkeypatch.setattr(db, "get_db_cursor", fake_get_db_cursor)
     for mod in (range_processor, indexer_main):
         monkeypatch.setattr(mod, "bulk_insert_utxos_copy", insert_utxos)
         monkeypatch.setattr(mod, "bulk_delete_utxos", delete_utxos)
-        monkeypatch.setattr(mod, "bulk_insert_block_log_copy", insert_block_log)
+        monkeypatch.setattr(mod, "insert_block_log", insert_block_log)
         monkeypatch.setattr(mod, "update_address_status_with_vout_balance", noop)
         monkeypatch.setattr(mod, "update_address_status_with_vin_balance", noop)
         monkeypatch.setattr(mod, "upsert_stats", noop)
@@ -109,14 +112,29 @@ def install_fake_db(monkeypatch, fdb):
 # Synthetic chain
 # ---------------------------------------------------------------------------
 def _vout(value=50.0):
-    return {"value": value, "scriptPubKey": {"type": "pubkeyhash", "address": "1Addr", "hex": "76a9"}}
+    return {
+        "value": value,
+        "scriptPubKey": {"type": "pubkeyhash", "address": "1Addr", "hex": "76a9"},
+    }
 
 
 def make_block(height, coinbase_txid=None, spends=()):
     """A block with one coinbase output, plus one tx spending each outpoint in `spends`."""
-    txs = [{"txid": coinbase_txid or f"cb{height}", "vin": [{"coinbase": "00"}], "vout": [_vout()]}]
+    txs = [
+        {
+            "txid": coinbase_txid or f"cb{height}",
+            "vin": [{"coinbase": "00"}],
+            "vout": [_vout()],
+        }
+    ]
     for i, (txid, vout) in enumerate(spends):
-        txs.append({"txid": f"spend{height}_{i}", "vin": [{"txid": txid, "vout": vout}], "vout": [_vout(1.0)]})
+        txs.append(
+            {
+                "txid": f"spend{height}_{i}",
+                "vin": [{"txid": txid, "vout": vout}],
+                "vout": [_vout(1.0)],
+            }
+        )
     return {"hash": f"hash{height}", "time": 1_231_006_505 + height, "tx": txs}
 
 
@@ -141,7 +159,9 @@ def test_missing_block_stops_range_processing(monkeypatch):
     with pytest.raises(RuntimeError, match="Block 7 not found"):
         range_processor.process_range(0, 19, FakeReader(blocks), chunk_size=10)
 
-    assert fdb.block_log == set(), "nothing from the chunk with the missing block may be written"
+    assert fdb.block_log == set(), (
+        "nothing from the chunk with the missing block may be written"
+    )
 
 
 def test_db_error_stops_range_processing(monkeypatch):
@@ -149,7 +169,9 @@ def test_db_error_stops_range_processing(monkeypatch):
     fdb = FakeDB()
     install_fake_db(monkeypatch, fdb)
     blocks = {h: make_block(h) for h in range(0, 40)}
-    blocks[25] = make_block(25, coinbase_txid="cb3")  # non-BIP30 duplicate txid -> utxos_pkey violation
+    blocks[25] = make_block(
+        25, coinbase_txid="cb3"
+    )  # non-BIP30 duplicate txid -> utxos_pkey violation
 
     with pytest.raises(psycopg2.IntegrityError, match="utxos_pkey"):
         range_processor.process_range(0, 39, FakeReader(blocks), chunk_size=10)
@@ -157,7 +179,9 @@ def test_db_error_stops_range_processing(monkeypatch):
     assert fdb.block_log == set(range(0, 20)), (
         f"only the chunks before the failure may be written; block_log={sorted(fdb.block_log)}"
     )
-    assert indexer_main.get_last_processed_height() + 1 == 20, "restart must resume at the failed chunk"
+    assert indexer_main.get_last_processed_height() + 1 == 20, (
+        "restart must resume at the failed chunk"
+    )
 
 
 def test_startup_refuses_block_log_with_gaps(monkeypatch):
@@ -178,7 +202,7 @@ def test_startup_refuses_block_log_with_gaps(monkeypatch):
 
     fdb.block_log = set(range(0, 50))
     indexer_main.check_block_log_contiguous()  # contiguous: no error
-    fdb.block_log = {923867}                     # UTXO-import mode leaves a single row
+    fdb.block_log = {923867}  # UTXO-import mode leaves a single row
     indexer_main.check_block_log_contiguous()
 
 
@@ -235,6 +259,7 @@ def test_live_sync_retries_failed_block_instead_of_skipping(monkeypatch):
     monkeypatch.setattr(indexer_main, "POLL_INTERVAL", 12345)
     monkeypatch.setattr(indexer_main, "RECONNECT_DELAY", 54321)
     monkeypatch.setattr(indexer_main, "schema_init", lambda: None)
+    monkeypatch.setattr(indexer_main, "create_deferred_utxo_indexes", lambda: None)
     monkeypatch.setattr(indexer_main, "test_rpc_connection", lambda: True)
     monkeypatch.setattr(indexer_main, "rpc_call", lambda method, params=None: tip)
     monkeypatch.setattr(indexer_main, "process_single_block", fake_process_single_block)
@@ -245,6 +270,10 @@ def test_live_sync_retries_failed_block_instead_of_skipping(monkeypatch):
 
     indexer_main.main()
 
-    assert 102 not in attempts, f"live sync indexed past failed block 101 (attempts={attempts})"
-    assert attempts.count(101) == 2 * indexer_main.MAX_RETRIES, "block 101 must be retried on the next poll"
+    assert 102 not in attempts, (
+        f"live sync indexed past failed block 101 (attempts={attempts})"
+    )
+    assert attempts.count(101) == 2 * indexer_main.MAX_RETRIES, (
+        "block 101 must be retried on the next poll"
+    )
     assert fdb.max_height() == 100
