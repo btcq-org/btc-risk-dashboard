@@ -733,8 +733,8 @@ def test_address_many_outputs_tracked_history_uses_balance_sat(caps, fake, clien
 
 def test_address_many_outputs_untracked_history_is_a_lower_bound(caps, fake, client):
     """After a dump import a later deposit can create the row holding only the
-    new amount (the backfill skips existing rows): balance_sat is only a
-    lower bound, like the partial sum."""
+    new amount, until indexer.address or repair_balances.sql rebuilds it:
+    balance_sat is only a lower bound, like the partial sum."""
     _, r = _address(
         fake,
         client,

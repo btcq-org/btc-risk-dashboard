@@ -124,3 +124,18 @@ docker compose exec pg /docker-entrypoint-initdb.d/01-roles.sh
 
 After step 3 the old `password` no longer works. If the old port was reachable from outside, also check
 the database and the container for changes the indexer didn't make.
+
+## Rebuilding address balances
+
+`address_status.balance_sat` is a running total kept by the indexer. If balances are wrong (for example
+negative, see issue #25), rebuild them from `utxos`. Stop the indexer, then run as the `indexer` role:
+
+```bash
+psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U indexer -d postgres -f scripts/repair_balances.sql
+```
+
+It is one transaction: it refuses to run while the indexer is connected, and rolls back if the new balances
+don't match the unspent outputs. The API can stay up, but may serve cached values for up to a couple of minutes.
+
+After bootstrapping from a UTXO dump, `python -m indexer.address` fills in the balances. It also needs the
+indexer stopped.
