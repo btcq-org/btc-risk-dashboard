@@ -17,5 +17,6 @@ uvicorn[standard]>=0.22.0
 
 # Testing
 pytest>=7.0.0
+httpx>=0.24.0  # required by fastapi.testclient
 
 # Optional: indexer.read_blocks.py uses blockchain-parser (conflicts with python-bitcoinlib>=0.12)

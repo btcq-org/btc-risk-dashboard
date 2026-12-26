@@ -23,8 +23,13 @@ def detect_script_type(spk: Dict[str, Any]) -> Optional[str]:
         "op_return": "OP_RETURN",
         "nonstandard": "nonstandard",
         # Passthrough when type is already our label (e.g. from BLK get_script_type)
-        "P2PK": "P2PK", "P2PKH": "P2PKH", "P2SH": "P2SH", "P2MS": "P2MS",
-        "P2WPKH": "P2WPKH", "P2WSH": "P2WSH", "P2TR": "P2TR",
+        "P2PK": "P2PK",
+        "P2PKH": "P2PKH",
+        "P2SH": "P2SH",
+        "P2MS": "P2MS",
+        "P2WPKH": "P2WPKH",
+        "P2WSH": "P2WSH",
+        "P2TR": "P2TR",
     }
 
     return script_type_map.get(t, "nonstandard")
@@ -62,9 +67,17 @@ def get_script_type(script_hex: str, address: str) -> str:
 
     def disassemble():
         opcodes = {
-            0x76: 'OP_DUP', 0xa9: 'OP_HASH160', 0x88: 'OP_EQUALVERIFY', 0xac: 'OP_CHECKSIG',
-            0x87: 'OP_EQUAL', 0x51: 'OP_1', 0x52: 'OP_2', 0x53: 'OP_3', 0xae: 'OP_CHECKMULTISIG',
-            0x00: 'OP_0', 0x01: 'OP_1'
+            0x76: "OP_DUP",
+            0xA9: "OP_HASH160",
+            0x88: "OP_EQUALVERIFY",
+            0xAC: "OP_CHECKSIG",
+            0x87: "OP_EQUAL",
+            0x51: "OP_1",
+            0x52: "OP_2",
+            0x53: "OP_3",
+            0xAE: "OP_CHECKMULTISIG",
+            0x00: "OP_0",
+            0x01: "OP_1",
         }
         # OP_PUSHDATA1 = 0x4c, OP_PUSHDATA2 = 0x4d (needed for P2PK with non-minimal push)
         disasm = []
@@ -75,80 +88,176 @@ def get_script_type(script_hex: str, address: str) -> str:
             if 1 <= op <= 75:
                 data_len = op
                 if i + data_len > len(script):
-                    return ['ERROR']
-                data_hex = script[i:i + data_len].hex()
-                disasm.append(f'PUSH_{data_len}:{data_hex}')
+                    return ["ERROR"]
+                data_hex = script[i : i + data_len].hex()
+                disasm.append(f"PUSH_{data_len}:{data_hex}")
                 i += data_len
-            elif op == 0x4c:  # OP_PUSHDATA1
+            elif op == 0x4C:  # OP_PUSHDATA1
                 if i >= len(script):
-                    return ['ERROR']
+                    return ["ERROR"]
                 data_len = script[i]
                 i += 1
                 if i + data_len > len(script):
-                    return ['ERROR']
-                data_hex = script[i:i + data_len].hex()
-                disasm.append(f'PUSH_{data_len}:{data_hex}')
+                    return ["ERROR"]
+                data_hex = script[i : i + data_len].hex()
+                disasm.append(f"PUSH_{data_len}:{data_hex}")
                 i += data_len
-            elif op == 0x4d:  # OP_PUSHDATA2
+            elif op == 0x4D:  # OP_PUSHDATA2
                 if i + 2 > len(script):
-                    return ['ERROR']
+                    return ["ERROR"]
                 data_len = script[i] | (script[i + 1] << 8)
                 i += 2
                 if i + data_len > len(script):
-                    return ['ERROR']
-                data_hex = script[i:i + data_len].hex()
-                disasm.append(f'PUSH_{data_len}:{data_hex}')
+                    return ["ERROR"]
+                data_hex = script[i : i + data_len].hex()
+                disasm.append(f"PUSH_{data_len}:{data_hex}")
                 i += data_len
             else:
-                name = opcodes.get(op, f'OP_{op:02x}')
+                name = opcodes.get(op, f"OP_{op:02x}")
                 disasm.append(name)
         return disasm
 
     disasm = disassemble()
 
-    if (len(disasm) == 5 and
-        disasm[0] == 'OP_DUP' and
-        disasm[1] == 'OP_HASH160' and
-        disasm[2].startswith('PUSH_20:') and
-        disasm[3] == 'OP_EQUALVERIFY' and
-        disasm[4] == 'OP_CHECKSIG'):
-        return 'P2PKH'
+    if (
+        len(disasm) == 5
+        and disasm[0] == "OP_DUP"
+        and disasm[1] == "OP_HASH160"
+        and disasm[2].startswith("PUSH_20:")
+        and disasm[3] == "OP_EQUALVERIFY"
+        and disasm[4] == "OP_CHECKSIG"
+    ):
+        return "P2PKH"
 
-    if (len(disasm) == 3 and
-        disasm[0] == 'OP_HASH160' and
-        disasm[1].startswith('PUSH_20:') and
-        disasm[2] == 'OP_EQUAL'):
-        return 'P2SH'
+    if (
+        len(disasm) == 3
+        and disasm[0] == "OP_HASH160"
+        and disasm[1].startswith("PUSH_20:")
+        and disasm[2] == "OP_EQUAL"
+    ):
+        return "P2SH"
 
-    if (len(disasm) == 2 and
-        disasm[0] == 'OP_0' and
-        disasm[1].startswith('PUSH_20:')):
-        return 'P2WPKH'
+    if len(disasm) == 2 and disasm[0] == "OP_0" and disasm[1].startswith("PUSH_20:"):
+        return "P2WPKH"
 
-    if (len(disasm) == 2 and
-        disasm[0] == 'OP_0' and
-        disasm[1].startswith('PUSH_32:')):
-        return 'P2WSH'
+    if len(disasm) == 2 and disasm[0] == "OP_0" and disasm[1].startswith("PUSH_32:"):
+        return "P2WSH"
 
-    if (len(disasm) == 2 and
-        disasm[0] == 'OP_1' and
-        disasm[1].startswith('PUSH_32:')):
-        return 'P2TR'
+    if len(disasm) == 2 and disasm[0] == "OP_1" and disasm[1].startswith("PUSH_32:"):
+        return "P2TR"
 
     # P2PK: one push of 33 or 65 bytes (compressed/uncompressed pubkey) then OP_CHECKSIG.
     # Push can be minimal (opcode 33/65) or OP_PUSHDATA1 (disasm length 3).
-    if disasm and disasm[-1] == 'OP_CHECKSIG':
-        push_elem = disasm[0] if len(disasm) == 2 else (disasm[1] if len(disasm) == 3 else None)
-        if push_elem and (push_elem.startswith('PUSH_33:') or push_elem.startswith('PUSH_65:')):
-            return 'P2PK'
+    if disasm and disasm[-1] == "OP_CHECKSIG":
+        push_elem = (
+            disasm[0] if len(disasm) == 2 else (disasm[1] if len(disasm) == 3 else None)
+        )
+        if push_elem and (
+            push_elem.startswith("PUSH_33:") or push_elem.startswith("PUSH_65:")
+        ):
+            return "P2PK"
 
-    if (len(disasm) >= 4 and disasm[-1] == 'OP_CHECKMULTISIG' and
-        disasm[-2] in ['OP_1', 'OP_2', 'OP_3'] and disasm[0] in ['OP_1', 'OP_2', 'OP_3']):
-        pubkey_pushes = [d for d in disasm[1:-2] if d.startswith('PUSH_33:') or d.startswith('PUSH_65:')]
+    if (
+        len(disasm) >= 4
+        and disasm[-1] == "OP_CHECKMULTISIG"
+        and disasm[-2] in ["OP_1", "OP_2", "OP_3"]
+        and disasm[0] in ["OP_1", "OP_2", "OP_3"]
+    ):
+        pubkey_pushes = [
+            d
+            for d in disasm[1:-2]
+            if d.startswith("PUSH_33:") or d.startswith("PUSH_65:")
+        ]
         if len(pubkey_pushes) >= 2:
-            return 'P2MS'
+            return "P2MS"
 
-    if address.startswith('bc1p'):
-        return 'Bech32'
+    if address.startswith("bc1p"):
+        return "Bech32"
 
-    return 'unknown'
+    return "unknown"
+
+
+# pycoin networks for config.NETWORK. Testnet, testnet4 and signet share
+# their address encodings (m/n, 2, tb1); regtest differs in bech32 (bcrt1).
+_PYCOIN_NETWORK_SYMBOLS = {
+    "mainnet": "btc",
+    "testnet": "xtn",
+    "testnet4": "xtn",
+    "signet": "xtn",
+    "regtest": "xrt",
+}
+
+
+def pycoin_network(name: str):
+    """The pycoin network for a config.NETWORK value, or None if unknown."""
+    import importlib
+
+    symbol = _PYCOIN_NETWORK_SYMBOLS.get(name)
+    if symbol is None:
+        return None
+    return importlib.import_module(f"pycoin.symbols.{symbol}").network
+
+
+def _key_hash(net, address: str) -> Optional[bytes]:
+    try:
+        script = net.contract.for_address(address)
+    except Exception:
+        return None
+    if script is None:
+        return None
+    if (
+        len(script) == 25
+        and script[:3] == b"\x76\xa9\x14"
+        and script[23:] == b"\x88\xac"
+    ):
+        return script[3:23]
+    if len(script) == 22 and script[:2] == b"\x00\x14":
+        return script[2:]
+    return None
+
+
+def _key_hash_encodings(net, key_hash: bytes) -> Dict[str, str]:
+    from pycoin.encoding.hash import hash160
+
+    p2wpkh_script = b"\x00\x14" + key_hash
+    return {
+        str(net.address.for_script(b"\x76\xa9\x14" + key_hash + b"\x88\xac")): "P2PKH",
+        str(net.address.for_script(p2wpkh_script)): "P2WPKH",
+        str(
+            net.address.for_script(b"\xa9\x14" + hash160(p2wpkh_script) + b"\x87")
+        ): "P2SH-P2WPKH",
+    }
+
+
+def key_hash_addresses(address: str, network_name: str = "mainnet"):
+    """Every address string under which the indexer stores the key hash behind
+    a P2PKH or P2WPKH address.
+
+    P2PKH, P2WPKH and P2SH-wrapped P2WPKH all commit to the same 20-byte
+    hash160 of a (compressed) public key, so when any of them reveals the key
+    it is revealed for all of them. The indexer stores the address Bitcoin
+    Core reports (``address_from_vout``), in the configured network's
+    encoding, but falls back to pycoin's mainnet encoding when there is none:
+    for every P2PK output (stored under its key's mainnet P2PKH address) and
+    for every output in BLK mode. On a non-mainnet network both encodings are
+    therefore returned.
+
+    Returns ``{"addresses": {address: kind}, "p2pk_host": address}``, where
+    kind is P2PKH, P2WPKH or P2SH-P2WPKH (the input address among them) and
+    p2pk_host is where this key's P2PK outputs are stored. None when the
+    address is not P2PKH or P2WPKH (a P2SH or P2WSH address hides its script,
+    a P2TR address holds a tweaked key) or the network is unknown.
+    """
+    configured = pycoin_network(network_name)
+    if configured is None:
+        return None
+    key_hash = _key_hash(configured, address)
+    if key_hash is None and configured is not network:
+        key_hash = _key_hash(network, address)  # stored by the mainnet fallback
+    if key_hash is None:
+        return None
+    addresses = _key_hash_encodings(configured, key_hash)
+    fallback = _key_hash_encodings(network, key_hash)
+    addresses.update(fallback)
+    p2pk_host = next(a for a, kind in fallback.items() if kind == "P2PKH")
+    return {"addresses": addresses, "p2pk_host": p2pk_host}
