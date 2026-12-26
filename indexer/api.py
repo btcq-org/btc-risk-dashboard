@@ -1,14 +1,18 @@
 import logging
+import os
 from contextlib import asynccontextmanager
 from typing import Optional
 
 import psycopg2
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from psycopg2.extras import RealDictCursor
 
-from . import config, db
+from . import cache, config, db
+from .cache import CacheHeadersMiddleware, cached, normalize_q
+from .ratelimit import RateLimitMiddleware
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +62,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        logger.info("cache stats at shutdown: %s", cache.all_stats())
         db.shutdown_pool()
 
 
@@ -132,10 +137,16 @@ class UnhandledErrorMiddleware:
             await response(scope, receive, send)
 
 
-# Middleware added later wraps middleware added earlier, so this order puts
-# CORSMiddleware outside UnhandledErrorMiddleware and every response, including
-# error responses, gets CORS headers.
+# Middleware added later wraps middleware added earlier. Outermost first:
+#   GZip -> CORS -> RateLimit -> CacheHeaders -> UnhandledError -> routes
+# CORS is outside everything that can produce a response (429s, 500s, DB
+# errors), so every response gets CORS headers. RateLimit runs before routing
+# and therefore before the response cache: cached endpoints can't be used to
+# get around it. CacheHeaders is outside UnhandledError so it also marks the
+# generic 500 as no-store.
 app.add_middleware(UnhandledErrorMiddleware)
+app.add_middleware(CacheHeadersMiddleware)
+app.add_middleware(RateLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],  # Allows all origins
@@ -143,9 +154,23 @@ app.add_middleware(
     allow_methods=["*"],  # Allows all methods
     allow_headers=["*"],  # Allows all headers
 )
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+
+@app.get("/internal/cache-stats", include_in_schema=False)
+def internal_cache_stats():
+    """Per-cache hit/miss/stale/eviction counters for this worker process.
+    Only served when API_DEBUG_ENDPOINTS=1; otherwise it's a plain 404."""
+    if not config.API_DEBUG_ENDPOINTS:
+        raise HTTPException(status_code=404, detail="Not Found")
+    return JSONResponse(
+        {"pid": os.getpid(), "enabled": config.API_CACHE_ENABLED, **cache.all_stats()},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/stats/overview")
+@cached("stats")
 def stats_overview():
     with db.get_db_cursor(cursor_factory=RealDictCursor) as cur:
         # Get all stats from stats table
@@ -250,6 +275,7 @@ def stats_overview():
 
 
 @app.get("/stats/supply")
+@cached("stats")
 def stats_supply():
     """Return total supply and balance_sat for each script type from the stats table."""
     with db.get_db_cursor(cursor_factory=RealDictCursor) as cur:
@@ -280,6 +306,7 @@ def stats_supply():
 
 
 @app.get("/address/status")
+@cached("address_status")
 def address_status_list(
     script_type: Optional[str] = Query(None, description="Filter by script_pub_type"),
     reused: Optional[bool] = Query(None, description="Filter by reused flag"),
@@ -387,6 +414,7 @@ def address_status_list(
 
 
 @app.get("/address/stats")
+@cached("stats")
 def address_stats():
     """Return aggregated address stats from address_stats table."""
     with db.get_db_cursor(cursor_factory=RealDictCursor) as cur:
@@ -406,6 +434,8 @@ def address_stats():
 
 
 @app.get("/search")
+# An empty result is cached only for API_CACHE_TTL_NEGATIVE seconds.
+@cached("lookup", normalize=normalize_q, is_not_found=lambda r: not r["results"])
 def search(q: str = Query(..., min_length=1)):
     results = []
     with db.get_db_cursor(cursor_factory=RealDictCursor) as cur:
@@ -500,6 +530,7 @@ def search(q: str = Query(..., min_length=1)):
 
 
 @app.get("/latest/utxos")
+@cached("latest")
 def latest_utxos(
     limit: int = Query(20, ge=1, le=100),
     spent: bool = Query(
@@ -549,6 +580,7 @@ def latest_utxos(
 
 
 @app.get("/latest/blocks")
+@cached("latest")
 def latest_blocks(limit: int = Query(20, ge=1, le=100)):
     """Return the most recent blocks scanned."""
     with db.get_db_cursor(cursor_factory=RealDictCursor) as cur:
@@ -566,6 +598,7 @@ def latest_blocks(limit: int = Query(20, ge=1, le=100)):
 
 
 @app.get("/latest/addresses")
+@cached("latest")
 def latest_addresses(limit: int = Query(150, ge=1, le=1000)):
     """Return the most recently created addresses from address_status table.
     Walks address_status_created_block_idx backwards from the newest block
@@ -594,6 +627,8 @@ def latest_addresses(limit: int = Query(150, ge=1, le=1000)):
 
 
 @app.get("/address")
+# The 404 is cached for API_CACHE_TTL_NEGATIVE seconds.
+@cached("lookup", normalize=normalize_q, cache_not_found=True)
 def address_utxo_stats(q: str = Query(..., min_length=1)):
     """
     For the given address, return UTXO stats: total_utxos, spent_utxos, unspent_utxos, spent_value_sat, unspent_value_sat, total_value_sat.
