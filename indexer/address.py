@@ -7,9 +7,15 @@ Runs address.sql to create tables, then:
 3. Tracks all P2PK addresses until the latest block
 4. Updates address_status with reuse information
 5. Updates address_stats after address_status is complete
+
+Run it with the indexer stopped: step 1 replaces the balances in address_status
+and refuses to run while the indexer is connected.
 """
 
 import os
+import sys
+
+import psycopg2.errors
 from psycopg2.extras import execute_values, RealDictCursor
 from pycoin.symbols.btc import network
 
@@ -47,6 +53,44 @@ def schema_init():
         print("Address schema initialization completed.")
 
 
+class IndexerRunningError(RuntimeError):
+    """address_status can't be rebuilt while the indexer may be writing to it."""
+
+
+def _lock_for_balance_rebuild(cur):
+    """Make sure nothing else writes utxos or address_status in this transaction.
+
+    The rebuild replaces running balances with sums over utxos, so a block
+    committed between reading the sums and writing them would be lost.
+
+    A connected indexer is refused by its application_name. The table lock is
+    what guarantees safety: it also holds off an indexer that is too old to set
+    that name or that starts during the rebuild. Its writes wait for this
+    transaction and are then applied to the new balances. Reads (the API) are
+    not blocked. The tables are locked in the order the indexer writes them.
+    """
+    cur.execute("""
+        SELECT COUNT(*) FROM pg_stat_activity
+        WHERE datname = current_database()
+          AND application_name = 'btcq-indexer'
+          AND pid <> pg_backend_pid()
+    """)
+    if cur.fetchone()[0]:
+        raise IndexerRunningError(
+            "the indexer is connected to this database; stop it and run this again"
+        )
+    # Wait rather than NOWAIT: autovacuum also conflicts, and yields when waited on.
+    cur.execute("SET LOCAL lock_timeout = '30s'")
+    try:
+        cur.execute("LOCK TABLE utxos, address_status IN SHARE ROW EXCLUSIVE MODE")
+    except psycopg2.errors.LockNotAvailable as e:
+        raise IndexerRunningError(
+            "another session is writing to utxos or address_status; "
+            "stop the indexer and run this again"
+        ) from e
+    cur.execute("SET LOCAL lock_timeout = 0")
+
+
 def calculate_addresses_from_utxos(return_total: bool = False):
     """
     Calculate addresses from UTXOs table and populate address_status.
@@ -56,19 +100,29 @@ def calculate_addresses_from_utxos(return_total: bool = False):
     - created_block_timestamp (first appearance timestamp)
     - balance_sat (current balance)
 
+    Balances of existing rows are replaced, and addresses with no unspent output
+    left are set to 0. The indexer must be stopped: raises IndexerRunningError
+    otherwise. scripts/repair_balances.sql runs the same statements; keep the two
+    in step.
+
     Uses INSERT ... SELECT to process data entirely in the database without loading into RAM.
 
     Args:
         return_total: If True, return total_count from address_status table.
-                     If False, return inserted_count (newly inserted rows).
+                     If False, return the number of rows inserted or updated.
 
     Returns:
-        int: Either inserted_count or total_count based on return_total parameter
+        int: Either the changed row count or total_count based on return_total parameter
     """
     print("Calculating addresses from UTXOs table...")
 
     with db.get_db_cursor() as cur:
-        # Insert/update address_status directly from UTXOs using a single query
+        _lock_for_balance_rebuild(cur)
+
+        # Insert/update address_status directly from UTXOs using a single query.
+        # Unchanged rows are not rewritten. created_block only moves back: a row
+        # the spend path created first carries the block of that spend. The
+        # timestamp follows its block (0 = unknown, e.g. from a UTXO dump).
         cur.execute("""
             INSERT INTO address_status (
                 address,
@@ -83,30 +137,58 @@ def calculate_addresses_from_utxos(return_total: bool = False):
                 MAX(script_pub_type) AS script_pub_type,
                 FALSE AS reused,
                 MIN(created_block) AS created_block,
-                MIN(created_block_timestamp) AS created_block_timestamp,
+                COALESCE(MIN(created_block_timestamp), 0) AS created_block_timestamp,
                 SUM(CASE WHEN NOT spent THEN value_sat ELSE 0 END) AS balance_sat
             FROM utxos
             WHERE address IS NOT NULL AND address <> ''
             GROUP BY address
-            ON CONFLICT (address) DO NOTHING
+            ON CONFLICT (address) DO UPDATE SET
+                balance_sat = EXCLUDED.balance_sat,
+                created_block = LEAST(address_status.created_block, EXCLUDED.created_block),
+                created_block_timestamp = CASE
+                    WHEN EXCLUDED.created_block < address_status.created_block
+                      OR (EXCLUDED.created_block = address_status.created_block
+                          AND address_status.created_block_timestamp = 0)
+                    THEN EXCLUDED.created_block_timestamp
+                    ELSE address_status.created_block_timestamp
+                END
+            WHERE address_status.balance_sat <> EXCLUDED.balance_sat
+               OR EXCLUDED.created_block < address_status.created_block
+               OR (EXCLUDED.created_block = address_status.created_block
+                   AND address_status.created_block_timestamp = 0
+                   AND EXCLUDED.created_block_timestamp <> 0)
         """)
 
-        # Get count of inserted rows using rowcount (more efficient than fetching all rows)
-        inserted_count = cur.rowcount
+        # rowcount covers inserted and updated rows
+        changed_count = cur.rowcount
+
+        # Spent outputs are deleted from utxos, so the query above has no row for
+        # an address whose outputs are all spent, and its old balance would stay.
+        cur.execute("""
+            UPDATE address_status a
+            SET balance_sat = 0
+            WHERE a.balance_sat <> 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM utxos u WHERE u.address = a.address AND NOT u.spent
+              )
+        """)
+        zeroed_count = cur.rowcount
+        summary = (
+            f"Inserted or updated: {changed_count}, "
+            f"set to zero (no unspent outputs): {zeroed_count}"
+        )
 
         if return_total:
             # Get total count
             cur.execute("SELECT COUNT(*) FROM address_status")
             total_count = cur.fetchone()[0]
             print(
-                f"Address status populated successfully. Inserted: {inserted_count}, Total addresses: {total_count}"
+                f"Address status populated successfully. {summary}, Total addresses: {total_count}"
             )
             return total_count
         else:
-            print(
-                f"Address status populated successfully. Inserted: {inserted_count} addresses"
-            )
-            return inserted_count
+            print(f"Address status populated successfully. {summary}")
+            return changed_count + zeroed_count
 
 
 def check_address_reuse_from_blocks(start_block: int, num_blocks: int = 10):
@@ -762,14 +844,20 @@ def main():
     print("Address Processing Script")
     print("=" * 70)
 
-    # Initialize database pool
-    db.init_pool()
+    # Initialize database pool, under its own name so that the check for a
+    # running indexer doesn't find this process.
+    db.init_pool(application_name="btcq-address")
 
     # Initialize schema (run address.sql)
     schema_init()
 
     # Step 1: Calculate addresses from UTXOs table
-    calculate_addresses_from_utxos()
+    try:
+        calculate_addresses_from_utxos()
+    except IndexerRunningError as e:
+        print(f"Fatal: {e}")
+        db.shutdown_pool()
+        sys.exit(1)
 
     # Step 2: Get the latest block height and check for address reuse
     latest_block = get_latest_block_height()
