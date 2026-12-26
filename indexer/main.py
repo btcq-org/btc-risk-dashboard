@@ -57,11 +57,9 @@ def test_rpc_connection():
         print("\n  Troubleshooting steps:")
         print("  1. Ensure Bitcoin Core is running")
         print("  2. Check that RPC is enabled in bitcoin.conf:")
-        print(f"     - rpcuser={RPC_USER}")
-        print(f"     - rpcpassword={RPC_PASSWORD}")
+        print("     - rpcauth=... for RPC_USER and RPC_PASSWORD (see README.md)")
         print(f"     - rpcport={RPC_PORT}")
-        print("     - rpcallowip=127.0.0.1 (or 0.0.0.0/0 for all)")
-        print("     - rpcbind=127.0.0.1 (or 0.0.0.0 for all)")
+        print("     - rpcallowip and rpcbind matching where the indexer runs")
         print("  3. If using Docker, ensure the container is running:")
         print("     docker ps | grep bitcoind")
         print("  4. Verify the port is correct (18332 for testnet, 8332 for mainnet)")
@@ -1336,6 +1334,8 @@ def main():
     # Set up signal handlers for graceful shutdown
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
+
+    config.require_rpc_credentials()
 
     # Initialize database pool once at startup
     db.init_pool()

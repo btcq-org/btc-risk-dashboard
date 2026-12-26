@@ -9,7 +9,8 @@
 Needs Docker with Compose, and Python 3.10 or newer.
 
 1. Copy `.env.example` to `.env` and set `NETWORK`, `POSTGRES_PASSWORD`, `DB_PASS` and `API_DB_PASS`
-   (see [Database roles](#database-roles-docker-compose)).
+   (see [Database roles](#database-roles-docker-compose)), and the
+   [Bitcoin RPC credentials](#bitcoin-rpc-credentials).
 
    `NETWORK` is `mainnet`, `testnet` (testnet3), `testnet4`, `signet` or `regtest`. For development, use
    `testnet4`: Bitcoin Core 30.2 estimates about 22 GB for its blocks, 240 GB for testnet and 810 GB for mainnet.
@@ -94,6 +95,27 @@ Tests that need a live bitcoind or blk*.dat files are marked `integration` and s
 ```bash
 BLOCKS_DIR=/path/to/blocks pytest -m integration
 ```
+
+## Bitcoin RPC credentials
+
+There are no default credentials. `docker compose` refuses to start without `RPC_AUTH`, and the indexer without
+`RPC_USER` and `RPC_PASSWORD`. This prints all three, with a random password; put them in `.env` in place of the
+empty ones:
+
+```bash
+python3 - <<'EOF'
+import hashlib, hmac, secrets
+user, password, salt = "indexer", secrets.token_hex(32), secrets.token_hex(16)
+digest = hmac.new(salt.encode(), password.encode(), hashlib.sha256).hexdigest()
+print(f"RPC_USER={user}\nRPC_PASSWORD={password}\nRPC_AUTH='{user}:{salt}${digest}'")
+EOF
+```
+
+`RPC_AUTH` has the format of Bitcoin Core's `share/rpcauth/rpcauth.py`. Then run `docker compose up -d bitcoin` to
+restart the node with them.
+
+RPC is published on `127.0.0.1:18332` only. Don't change that to `18332:18332`: Docker-published ports bypass
+host firewalls such as `ufw`.
 
 ## Database roles (docker-compose)
 
@@ -203,6 +225,14 @@ sudo mv k9s /bin
 rm LICENSE README.md k9s_Linux_amd64.tar.gz
 ```
 
+Create the RPC credentials as a Secret (don't commit them):
+
+```bash
+kubectl create secret generic bitcoind-rpc \
+  --from-literal=rpcuser=indexer \
+  --from-literal=rpcpassword="$(openssl rand -hex 32)"
+```
+
 Create the storage class, the volume, the node and its RPC service:
 
 ```bash
@@ -217,5 +247,12 @@ kubectl apply -f bitcoind-testnet.yaml
 kubectl apply -f bitcoin-service.yaml
 ```
 
-RPC is then available on port 30032 of the host. To index from it, set `NETWORK=testnet4`, `RPC_PORT=30032` and
-`BLOCK_SOURCE=rpc`.
+RPC is reachable only from inside the cluster (from the pod network `10.1.0.0/16`, the MicroK8s default; see
+`-rpcallowip` in `bitcoind-testnet.yaml`). To index from the host, forward it to localhost:
+
+```bash
+kubectl port-forward svc/bitcoind-rpc 18332:18332
+```
+
+and run the indexer with `NETWORK=testnet4`, `BLOCK_SOURCE=rpc`, and the Secret's values as `RPC_USER` and
+`RPC_PASSWORD`.

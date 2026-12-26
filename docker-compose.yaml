@@ -11,6 +11,9 @@ services:
     # calls mainnet "main" and testnet "test"; the other names are the same.
     environment:
       - NETWORK=${NETWORK:?set NETWORK in .env (see .env.example)}
+      # The rpcauth line for RPC_USER/RPC_PASSWORD: a salted hash, so the node never
+      # gets the password itself.
+      - RPC_AUTH=${RPC_AUTH:?set RPC_AUTH in .env (see "Bitcoin RPC credentials" in README.md)}
     command:
       - sh
       - -c
@@ -20,9 +23,11 @@ services:
           testnet) chain=test ;;
           *) chain="$$NETWORK" ;;
         esac
-        exec /entrypoint.sh -printtoconsole -chain="$$chain"
+        exec /entrypoint.sh -printtoconsole -chain="$$chain" -rpcauth="$$RPC_AUTH"
+    # RPC is bound to localhost only, for the indexer running on the host. Never
+    # publish 18332 on 0.0.0.0: Docker-published ports bypass host firewalls such as ufw.
     ports:
-      - 18332:18332
+      - 127.0.0.1:18332:18332
       - 18333:18333
 
   pg:

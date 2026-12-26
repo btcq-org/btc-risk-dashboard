@@ -18,16 +18,31 @@ spec:
       containers:
       - name: bitcoind
         image: bitcoin/bitcoin:30.2
+        # From the bitcoind-rpc Secret (see "Bitcoin RPC credentials" in README.md)
+        env:
+          - name: RPC_USER
+            valueFrom:
+              secretKeyRef:
+                name: bitcoind-rpc
+                key: rpcuser
+          - name: RPC_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: bitcoind-rpc
+                key: rpcpassword
         args:
           # testnet4: about 22 GB of blocks, where testnet3 has 240 GB. The volume
           # has 60 GiB, for the blocks and txindex.
           - "-chain=testnet4"
           - "-port=18333"
           - "-rpcport=18332"
-          - "-rpcallowip=0.0.0.0/0"
+          # kubectl port-forward and the pod network. 10.1.0.0/16 is the MicroK8s
+          # default pod CIDR; change it if your cluster uses another one.
+          - "-rpcallowip=127.0.0.1"
+          - "-rpcallowip=10.1.0.0/16"
           - "-rpcbind=0.0.0.0"
-          - "-rpcuser=admin"
-          - "-rpcpassword=pass"
+          - "-rpcuser=$(RPC_USER)"
+          - "-rpcpassword=$(RPC_PASSWORD)"
           - "-txindex=1"
         ports:
           - containerPort: 18332 # RPC
