@@ -4,8 +4,6 @@ Bitcoin UTXO indexer - extracts VOUTs (UTXOs) from Bitcoin blocks
 and stores them in PostgreSQL for efficient querying.
 """
 
-from bitcoin import SelectParams
-
 import json
 import os
 import signal
@@ -33,8 +31,6 @@ RPC_PASSWORD = config.RPC_PASSWORD
 RPC_HOST = config.RPC_HOST
 RPC_PORT = config.RPC_PORT
 RPC_URL = config.RPC_URL
-
-SelectParams(NETWORK)
 
 POLL_INTERVAL = config.POLL_INTERVAL
 RECONNECT_DELAY = config.RECONNECT_DELAY
@@ -83,6 +79,26 @@ def test_rpc_connection():
     except Exception as e:
         print(f"✗ RPC connection test failed: {e}")
         return False
+
+
+def check_node_network():
+    """Raise RuntimeError unless the node is on the network NETWORK names.
+
+    Indexing another network's node would mix two chains in one database, or
+    store the wrong one without any visible error.
+    """
+    if NETWORK not in config.NETWORKS:
+        raise RuntimeError(
+            f"NETWORK={NETWORK} is not supported; use one of {', '.join(config.NETWORKS)}"
+        )
+    expected = config.NETWORKS[NETWORK][0]
+    chain = rpc_call("getblockchaininfo")["chain"]
+    if chain != expected:
+        name = next((n for n, c in config.NETWORKS.items() if c[0] == chain), chain)
+        raise RuntimeError(
+            f"the node at {RPC_URL} is on {name}, but NETWORK is {NETWORK}. "
+            "Set NETWORK to the node's network, or connect to another node."
+        )
 
 
 def rpc_call(method, params=None):
@@ -1318,6 +1334,13 @@ def main():
         print(
             "\nFatal: Cannot connect to Bitcoin RPC. Please fix the connection and try again."
         )
+        db.shutdown_pool()
+        sys.exit(1)
+
+    try:
+        check_node_network()
+    except Exception as e:
+        print(f"\nFatal: {e}")
         db.shutdown_pool()
         sys.exit(1)
 

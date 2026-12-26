@@ -9,7 +9,16 @@ import os
 # ---------------------------------------------------------------------------
 # Bitcoin / RPC
 # ---------------------------------------------------------------------------
-NETWORK = os.getenv("NETWORK", "mainnet")  # 'mainnet' | 'testnet' | 'regtest'
+# Supported values of NETWORK: Bitcoin Core's name for the chain, and the
+# subdirectory of its data directory
+NETWORKS = {
+    "mainnet": ("main", ""),
+    "testnet": ("test", "testnet3"),
+    "testnet4": ("testnet4", "testnet4"),
+    "signet": ("signet", "signet"),
+    "regtest": ("regtest", "regtest"),
+}
+NETWORK = os.getenv("NETWORK") or "mainnet"
 
 RPC_USER = os.getenv("RPC_USER", "admin")
 RPC_PASSWORD = os.getenv("RPC_PASSWORD", "pass")
@@ -19,10 +28,14 @@ RPC_URL = f"http://{RPC_HOST}:{RPC_PORT}/"
 
 # Block source: 'rpc' (Bitcoin Core RPC) or 'blk' (read from blk*.dat files)
 BLOCK_SOURCE = os.getenv("BLOCK_SOURCE", "blk").lower()
-# Path to blocks directory (only when BLOCK_SOURCE=blk). e.g. /path/to/data-bitcoin/blocks
-BLOCKS_DIR = os.path.expanduser(os.getenv("BLOCKS_DIR", "~/data-bitcoin/blocks"))
-# Optional: Bitcoin data dir for auto-detecting blocks (e.g. ~/.bitcoin or /path/to/data-bitcoin)
+# Bitcoin data dir (e.g. ~/.bitcoin or /path/to/data-bitcoin)
 BITCOIN_DIR = os.path.expanduser(os.getenv("BITCOIN_DIR", "~/data-bitcoin"))
+# Path to blocks directory (only when BLOCK_SOURCE=blk). Default: that of NETWORK
+# in BITCOIN_DIR, e.g. ~/data-bitcoin/blocks or ~/data-bitcoin/testnet4/blocks
+BLOCKS_DIR = os.path.expanduser(
+    os.getenv("BLOCKS_DIR")
+    or os.path.join(BITCOIN_DIR, NETWORKS.get(NETWORK, ("", ""))[1], "blocks")
+)
 # Optional: path to block index (LevelDB). Default: BLOCKS_DIR/index. If Bitcoin Core is running
 # it holds the lock; use a copy: stop Core, cp -r blocks/index /path/to/index-copy, start Core,
 # then set BLOCK_INDEX_DIR=/path/to/index-copy (or leave unset to scan blk files).
