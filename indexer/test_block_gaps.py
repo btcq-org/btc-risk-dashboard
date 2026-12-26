@@ -261,6 +261,7 @@ def test_live_sync_retries_failed_block_instead_of_skipping(monkeypatch):
     monkeypatch.setattr(indexer_main, "schema_init", lambda: None)
     monkeypatch.setattr(indexer_main, "create_deferred_utxo_indexes", lambda: None)
     monkeypatch.setattr(indexer_main, "test_rpc_connection", lambda: True)
+    monkeypatch.setattr(indexer_main, "check_node_network", lambda: None)
     monkeypatch.setattr(indexer_main, "rpc_call", lambda method, params=None: tip)
     monkeypatch.setattr(indexer_main, "process_single_block", fake_process_single_block)
     monkeypatch.setattr(indexer_main.time, "sleep", fake_sleep)

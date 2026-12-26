@@ -4,6 +4,9 @@ metadata:
   name: bitcoind-testnet
 spec:
   replicas: 1
+  # The volume can only be used by one node at a time
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: bitcoind-testnet
@@ -14,21 +17,24 @@ spec:
     spec:
       containers:
       - name: bitcoind
-        image: ruimarinho/bitcoin-core:latest
+        image: bitcoin/bitcoin:30.2
         args:
-          - "-testnet"
+          # testnet4: about 22 GB of blocks, where testnet3 has 240 GB. The volume
+          # has 60 GiB, for the blocks and txindex.
+          - "-chain=testnet4"
+          - "-port=18333"
+          - "-rpcport=18332"
           - "-rpcallowip=0.0.0.0/0"
           - "-rpcbind=0.0.0.0"
           - "-rpcuser=admin"
           - "-rpcpassword=pass"
-          - "-datadir=/bitcoin"
           - "-txindex=1"
         ports:
           - containerPort: 18332 # RPC
           - containerPort: 18333 # P2P
         volumeMounts:
           - name: bitcoin-data
-            mountPath: /data
+            mountPath: /home/bitcoin/.bitcoin # data directory of the image
       volumes:
         - name: bitcoin-data
           persistentVolumeClaim:

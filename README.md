@@ -1,78 +1,80 @@
-# MicroK8s Setup Instructions for Bitcoin Indexer
+# BTC risk dashboard: indexer and API
+
+- **Indexer** (`indexer/main.py`): reads blocks from a Bitcoin Core node and keeps the unspent outputs, the
+  addresses and the statistics in PostgreSQL (TimescaleDB).
+- **API** (`indexer/api.py`): serves them over HTTP, read-only.
+
+## Setup
+
+Needs Docker with Compose, and Python 3.10 or newer.
+
+1. Copy `.env.example` to `.env` and set `NETWORK`, `POSTGRES_PASSWORD`, `DB_PASS` and `API_DB_PASS`
+   (see [Database roles](#database-roles-docker-compose)).
+
+   `NETWORK` is `mainnet`, `testnet` (testnet3), `testnet4`, `signet` or `regtest`. For development, use
+   `testnet4`: Bitcoin Core 30.2 estimates about 22 GB for its blocks, 240 GB for testnet and 810 GB for mainnet.
+
+2. Start the node and the database. Node data goes to `~/data-bitcoin`. RPC is on port 18332 and P2P on 18333,
+   whatever the network.
+
+   ```bash
+   docker compose up -d
+   ```
+
+3. Install the Python dependencies:
+
+   ```bash
+   python3 -m venv .venv      # on Debian/Ubuntu, needs the python3-venv package
+   .venv/bin/pip install -r requirements.txt
+   ```
+
+4. Run the indexer. Python doesn't read `.env` by itself, so load it into the shell first:
+
+   ```bash
+   set -a; . ./.env; set +a
+   BLOCK_SOURCE=rpc .venv/bin/python -m indexer.main
+   ```
+
+   It creates the schema, catches up with the node and then follows new blocks. It stops at the start if the node
+   is on another network than `NETWORK`. Use one database per network.
+
+5. Run the API, in another shell with `.env` loaded the same way:
+
+   ```bash
+   .venv/bin/uvicorn indexer.api:app --host 127.0.0.1 --port 8000
+   ```
+
+   The endpoints are listed at <http://127.0.0.1:8000/docs>. For a public deployment, put it behind a proxy:
+   see `deploy/nginx.conf.example`.
+
+All settings are described in `.env.example`.
+
+### Reading blocks from files (faster)
+
+With `BLOCK_SOURCE=blk`, the default when it isn't set, the indexer catches up from the node's `blk*.dat` files
+and uses RPC only for the block hashes. The files are looked up in the blocks directory of `NETWORK` in
+`BITCOIN_DIR` (default `~/data-bitcoin`), or in `BLOCKS_DIR` if that is set. The user running the indexer must be
+able to read them.
+
+With `plyvel` (in `requirements.txt`) and Bitcoin Core's block index, the indexer seeks directly to each block.
+Without them it scans the files for every block, which is very slow, and logs `height N not in blk….dat, trying
+next file`. A running node locks the index, so give the indexer a copy:
 
 ```bash
-sudo apt update && sudo apt upgrade -y
-
-sudo snap install microk8s --classic --channel=1.28/stable
-
-sudo microk8s enable dns hostpath-storage  metrics-server
-
-# get config
-sudo microk8s config > ./.kube/config
-
-# bashrc
-vim .bashrc
+docker compose stop bitcoin
+cp -r ~/data-bitcoin/blocks/index ~/block-index      # testnet4: ~/data-bitcoin/testnet4/blocks/index
+docker compose start bitcoin
+export BLOCK_INDEX_DIR=~/block-index
 ```
 
-Bashrc config here:
+### Starting from a UTXO dump
 
-```bash
-# Config for K9s
-export KUBECONFIG=~/.kube/config
-# Use nano instead of vi as default editor
-export KUBE_EDITOR="vim"
-# Autocomplete kubectl
-source <(microk8s kubectl completion bash)
-```
+`IS_UTXO=1 python -m indexer.main` fills `utxos` from `./data/utxo.csv` instead of processing blocks. The height of
+the dump is fixed in the code (`read_utxo()` in `indexer/main.py`). Run `python -m indexer.address` afterwards: it
+fills in the address balances that `/search` and `/address` need. A database indexed from the first block doesn't
+need this step.
 
-```bash
-source .bashrc
-
-sudo snap install kubectl --classic
-
-# k9s
-wget https://github.com/derailed/k9s/releases/download/v0.27.3/k9s_Linux_amd64.tar.gz
-
-tar -xvzf k9s_Linux_amd64.tar.gz
-
-sudo mv k9s /bin
-
-rm LICENSE README.md k9s_Linux_amd64.tar.gz
-```
-
-Apply and Create SC and PVC
-
-```bash
-kubectl apply -f bitcoin-sc.yaml
-
-kubectl patch storageclass microk8s-hostpath -p '{"metadata": {"annotations":{"storageclass.kubernetes.io/is-default-class":"false"}}}'
-kubectl patch storageclass nvme-hostpath -p '{"metadata": {"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
-
-kubectl apply -f bitcoin-pvc.yaml
-kubectl apply -f bitcoin-service.yaml
-```
-
-The RPC should now be available on port 30032 of your localhost.
-
-```bash
-python ./indexer/quantum-at-risk.py
-```
-
-### BLK direct seeks (optional, faster)
-
-To use Bitcoin Core’s block index and seek directly to blocks instead of scanning blk files, install `plyvel`. On systems that don’t allow global `pip install`:
-
-```bash
-sudo apt install python3.12-venv   # if needed
-cd /root/btcq-indexer
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-.venv/bin/python -m indexer.main
-```
-
-Run the indexer with `.venv/bin/python` so `plyvel` is used and you see direct seeks instead of “height N not in blk….dat, trying next file”.
-
-### Tests and lint
+## Tests and lint
 
 CI (`.github/workflows/ci.yml`) runs these on every pull request and every push to `main`:
 
@@ -95,8 +97,8 @@ BLOCKS_DIR=/path/to/blocks pytest -m integration
 Postgres is published on `127.0.0.1:5432` only. Don't change that to `5432:5432`: Docker-published
 ports bypass host firewalls such as `ufw`.
 
-There are no default passwords. Copy `.env.example` to `.env` and set `POSTGRES_PASSWORD`, `DB_PASS`
-and `API_DB_PASS` (for example `openssl rand -hex 32` each). `docker compose` refuses to start without them,
+There are no default passwords. Set `POSTGRES_PASSWORD`, `DB_PASS` and `API_DB_PASS` in `.env`
+(for example `openssl rand -hex 32` each). `docker compose` refuses to start without them,
 and so do the indexer and the API.
 
 | Role       | Used by                         | Rights                                   |
@@ -153,3 +155,64 @@ psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U indexer -d postgres -f scripts/repair
 ```
 
 It is one transaction, scans all of `utxos` and `address_status`, and can be run again safely.
+
+## Kubernetes: testnet4 node on MicroK8s
+
+These manifests run only the node. Install MicroK8s and the tools:
+
+```bash
+sudo apt update && sudo apt upgrade -y
+
+sudo snap install microk8s --classic --channel=1.28/stable
+
+sudo microk8s enable dns hostpath-storage  metrics-server
+
+# get config
+sudo microk8s config > ./.kube/config
+
+# bashrc
+vim .bashrc
+```
+
+Bashrc config here:
+
+```bash
+# Config for K9s
+export KUBECONFIG=~/.kube/config
+# Use nano instead of vi as default editor
+export KUBE_EDITOR="vim"
+# Autocomplete kubectl
+source <(microk8s kubectl completion bash)
+```
+
+```bash
+source .bashrc
+
+sudo snap install kubectl --classic
+
+# k9s
+wget https://github.com/derailed/k9s/releases/download/v0.27.3/k9s_Linux_amd64.tar.gz
+
+tar -xvzf k9s_Linux_amd64.tar.gz
+
+sudo mv k9s /bin
+
+rm LICENSE README.md k9s_Linux_amd64.tar.gz
+```
+
+Create the storage class, the volume, the node and its RPC service:
+
+```bash
+cd kubernetes
+kubectl apply -f bitcoin-sc.yaml
+
+kubectl patch storageclass microk8s-hostpath -p '{"metadata": {"annotations":{"storageclass.kubernetes.io/is-default-class":"false"}}}'
+kubectl patch storageclass nvme-hostpath -p '{"metadata": {"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
+
+kubectl apply -f bitcoin-pvc.yaml
+kubectl apply -f bitcoind-testnet.yaml
+kubectl apply -f bitcoin-service.yaml
+```
+
+RPC is then available on port 30032 of the host. To index from it, set `NETWORK=testnet4`, `RPC_PORT=30032` and
+`BLOCK_SOURCE=rpc`.

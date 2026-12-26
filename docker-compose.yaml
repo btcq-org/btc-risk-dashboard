@@ -6,8 +6,21 @@ services:
     volumes:
       - ${HOME}/data-bitcoin:/home/bitcoin/.bitcoin
       - ./bitcoin.conf:/home/bitcoin/.bitcoin/bitcoin.conf
+    # NETWORK comes from .env and has no default: starting the wrong network
+    # means a wrong index, or an unplanned mainnet sync (~800 GB). Bitcoin Core
+    # calls mainnet "main" and testnet "test"; the other names are the same.
+    environment:
+      - NETWORK=${NETWORK:?set NETWORK in .env (see .env.example)}
     command:
-      - "-printtoconsole"
+      - sh
+      - -c
+      - |
+        case "$$NETWORK" in
+          mainnet) chain=main ;;
+          testnet) chain=test ;;
+          *) chain="$$NETWORK" ;;
+        esac
+        exec /entrypoint.sh -printtoconsole -chain="$$chain"
     ports:
       - 18332:18332
       - 18333:18333
