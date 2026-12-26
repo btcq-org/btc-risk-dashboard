@@ -14,6 +14,7 @@ from io import BytesIO
 
 # Import BLK file reading functions from test_blk.py
 try:
+    from . import config
     from .test_blk import (
         read_block,
         read_blk_file,
@@ -32,6 +33,7 @@ except ImportError:
     import sys
 
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from indexer import config
     from indexer.test_blk import (
         read_block,
         read_blk_file,
@@ -390,6 +392,16 @@ def convert_blk_to_rpc_format(blk_block: Dict[str, Any], height: int) -> Dict[st
     return rpc_block
 
 
+# Genesis block hash by config.NETWORK
+GENESIS_HASHES = {
+    "mainnet": "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
+    "testnet": "000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943",
+    "testnet4": "00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043",
+    "signet": "00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6",
+    "regtest": "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206",
+}
+
+
 class BLKFileReader:
     """
     Block reader that fetches blocks directly from Bitcoin Core .blk files.
@@ -450,6 +462,16 @@ class BLKFileReader:
         self._index_db = None  # keep open for lookups when index works
         self._block_index_works = self._check_block_index_at_startup()
 
+    def _genesis_hash(self) -> str:
+        """Genesis hash of the node's network, or of config.NETWORK if the node
+        can't be asked (yet)."""
+        if self.rpc_call is not None:
+            try:
+                return self.rpc_call("getblockhash", [0])
+            except Exception as e:
+                print("BLK Reader: could not get the genesis hash via RPC:", e)
+        return GENESIS_HASHES.get(config.NETWORK, GENESIS_HASHES["mainnet"])
+
     def _check_block_index_at_startup(self) -> bool:
         """Try to use Core's block index; keep DB open for lookups if available. Returns True if usable."""
         print("BLK Reader: Python", sys.executable)
@@ -469,7 +491,7 @@ class BLKFileReader:
                 "— will scan blk files",
             )
             return False
-        genesis_hex = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+        genesis_hex = self._genesis_hash()
         try:
             db = plyvel.DB(self._index_path, create_if_missing=False)
             key = b"b" + bytes.fromhex(genesis_hex)[::-1]
@@ -485,7 +507,7 @@ class BLKFileReader:
                 return True
             db.close()
             print(
-                "BLK Reader: block index open but genesis lookup failed — will scan blk files"
+                f"BLK Reader: genesis block {genesis_hex} not in the block index (is it from another network?) — will scan blk files"
             )
             return False
         except Exception as e:
