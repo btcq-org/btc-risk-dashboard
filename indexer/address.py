@@ -4,7 +4,8 @@ Address processing script - calculates addresses from UTXOs and checks for reuse
 Runs address.sql to create tables, then:
 1. Calculates addresses from UTXOs table
 2. Fetches blocks to check if addresses are reused (by looking at VINs)
-3. Tracks all P2PK addresses until the latest block
+3. Tracks all P2PK addresses until the latest block, continuing after the last
+   block an earlier run saved
 4. Updates address_status with reuse information
 5. Updates address_stats after address_status is complete
 
@@ -21,6 +22,7 @@ from pycoin.symbols.btc import network
 
 from . import config
 from . import db
+from .block_data import BIP30_DUPLICATE_COINBASES
 from .main import rpc_batch_call, RPCBatchError
 from .utils import detect_script_type, address_from_vout
 
@@ -318,10 +320,46 @@ def check_address_reuse_from_blocks(start_block: int, num_blocks: int = 10):
     return updated_count
 
 
-def _insert_p2pk_addresses_to_db(p2pk_addresses: dict):
+class P2PKScanError(RuntimeError):
+    """The P2PK scan stopped early. What it saved is consistent; rerun to resume."""
+
+
+# stats row holding the last height whose P2PK outputs and spends are included
+# in p2pk_status. Balances are stored as sums of per-block deltas, so each block
+# must be added exactly once: the row changes in the same transaction as the
+# balances, and every scan starts right after it.
+P2PK_SCANNED_KEY = "p2pk_scanned_through"
+
+
+def _start_p2pk_scan():
+    """Return the first height not yet included in p2pk_status.
+
+    Without the marker, p2pk_status was filled by a version that added every
+    block again on each run, so its balances can't be trusted: it is emptied and
+    the scan starts over from block 1.
     """
-    Helper function to insert/update P2PK addresses in the p2pk_status table.
-    All tracking (balance deltas, reuse status) is done in the p2pk_addresses dict.
+    with db.get_db_cursor() as cur:
+        cur.execute("SELECT value FROM stats WHERE key = %s", (P2PK_SCANNED_KEY,))
+        row = cur.fetchone()
+        if row is not None:
+            return row[0] + 1
+        print("No P2PK scan progress recorded: rebuilding p2pk_status from block 1.")
+        # stats before p2pk_status, the order _save_p2pk_blocks() locks them in:
+        # the other way round, two runs starting together can deadlock.
+        try:
+            cur.execute(
+                "INSERT INTO stats (key, value) VALUES (%s, 0)", (P2PK_SCANNED_KEY,)
+            )
+        except psycopg2.errors.UniqueViolation as e:
+            raise P2PKScanError("another indexer.address has just started") from e
+        cur.execute("TRUNCATE p2pk_status")
+    return 1
+
+
+def _save_p2pk_blocks(p2pk_addresses: dict, first_block: int, last_block: int):
+    """
+    Add the P2PK activity of blocks first_block..last_block to p2pk_status and
+    record that these blocks are included, in one transaction.
 
     Args:
         p2pk_addresses: Dictionary mapping address -> (block_height, block_timestamp, script_pub_type, balance_delta_sat, is_reused)
@@ -331,27 +369,25 @@ def _insert_p2pk_addresses_to_db(p2pk_addresses: dict):
     Returns:
         int: Number of addresses inserted/updated
     """
-    if not p2pk_addresses:
-        return 0
-
     with db.get_db_cursor() as cur:
+        cur.execute(
+            "UPDATE stats SET value = %s WHERE key = %s AND value = %s",
+            (last_block, P2PK_SCANNED_KEY, first_block - 1),
+        )
+        if cur.rowcount != 1:
+            raise P2PKScanError(
+                f"blocks {first_block}-{last_block} not saved: P2PK progress was "
+                "changed meanwhile (is another indexer.address running?)"
+            )
+        if not p2pk_addresses:
+            return 0
+
         # Prepare data for bulk insert
         address_data = []
         for address, address_info in p2pk_addresses.items():
-            if len(address_info) == 5:
-                block_height, block_timestamp, script_type, balance_delta, is_reused = (
-                    address_info
-                )
-            elif len(address_info) == 4:
-                # Backward compatibility: assume not reused
-                block_height, block_timestamp, script_type, balance_delta = address_info
-                is_reused = False
-            else:
-                # Backward compatibility: assume no balance delta and not reused
-                block_height, block_timestamp, script_type = address_info
-                balance_delta = 0
-                is_reused = False
-
+            block_height, block_timestamp, script_type, balance_delta, is_reused = (
+                address_info
+            )
             # Include all required fields: address, script_pub_type, reused, created_block, created_block_timestamp, balance_sat
             address_data.append(
                 (
@@ -394,25 +430,31 @@ def _insert_p2pk_addresses_to_db(p2pk_addresses: dict):
 
 
 def track_p2pk_addresses_from_blocks(
-    start_block: int,
     end_block: int,
     chunk_size: int = 10,
     insert_chunk_threshold: int = 1000,
 ):
     """
-    Track all P2PK addresses by scanning blocks from start_block to end_block.
+    Bring p2pk_status up to end_block by scanning the blocks not yet included in it.
     Extracts P2PK addresses from VOUTs and ensures they're recorded in p2pk_status table.
     Accumulates addresses in memory and only inserts to SQL after processing a specified number of chunks.
 
+    Raises P2PKScanError if a block can't be read: skipping it would leave its
+    outputs and spends out of the balances for good.
+
     Args:
-        start_block: The starting block height to scan
         end_block: The ending block height to scan (inclusive)
         chunk_size: Number of blocks to process in each batch (default: 10)
         insert_chunk_threshold: Number of chunks to process before inserting to SQL (default: 1000)
 
     Returns:
-        int: Number of P2PK addresses found and tracked
+        int: Number of P2PK addresses inserted or updated
     """
+    start_block = _start_p2pk_scan()
+    if start_block > end_block:
+        print(f"p2pk_status already includes all blocks up to {start_block - 1}.")
+        return 0
+
     print(f"Tracking P2PK addresses from blocks {start_block} to {end_block}...")
     print(
         f"Will insert to database after every {insert_chunk_threshold} chunks ({insert_chunk_threshold * chunk_size} blocks)"
@@ -425,6 +467,7 @@ def track_p2pk_addresses_from_blocks(
     p2pk_addresses = {}
 
     current_block = start_block
+    unsaved_from = start_block  # first height not yet saved to p2pk_status
     chunk_count = 0
     total_inserted = 0
 
@@ -432,12 +475,6 @@ def track_p2pk_addresses_from_blocks(
         # Calculate how many blocks to process in this chunk
         num_blocks = min(chunk_size, end_block - current_block + 1)
         block_heights = list(range(current_block, current_block + num_blocks))
-
-        if not block_heights:
-            break
-
-        hash_results = {}
-        block_results = {}
 
         try:
             # Batch getblockhash calls for all blocks
@@ -453,7 +490,6 @@ def track_p2pk_addresses_from_blocks(
             block_batch_requests = [
                 ("getblock", [hash_results[height], 4], height)
                 for height in block_heights
-                if height in hash_results
             ]
             block_results = rpc_batch_call(
                 block_batch_requests,
@@ -461,30 +497,23 @@ def track_p2pk_addresses_from_blocks(
             )
 
         except RPCBatchError as e:
-            print(
+            raise P2PKScanError(
                 f"RPC failure while fetching blocks {current_block}-{current_block + num_blocks - 1}: {e}"
-            )
-            # Continue with whatever blocks we successfully fetched
-            if not block_results:
-                current_block += num_blocks
-                chunk_count += 1
-                continue
+            ) from e
 
-        # Process all successfully fetched blocks
         for block_height in block_heights:
-            if block_height not in block_results:
-                print(f"Block {block_height} not found or failed to fetch. Skipping...")
-                continue
-
-            block = block_results[block_height]
+            block = block_results.get(block_height)
             if block is None:
-                print(f"Block {block_height} returned None. Skipping...")
-                continue
+                raise P2PKScanError(f"block {block_height} not returned by RPC")
 
             block_timestamp = block.get("time", 0)
 
             # Process all transactions in the block
             for tx in block.get("tx", []):
+                # Only one output exists for each of these txids (see block_data.py)
+                if (block_height, tx.get("txid")) in BIP30_DUPLICATE_COINBASES:
+                    continue
+
                 # First, process vins (transaction inputs) to check for reused P2PK addresses and track spent amounts
                 for vin in tx.get("vin", []):
                     # Skip coinbase transactions
@@ -629,53 +658,33 @@ def track_p2pk_addresses_from_blocks(
         current_block += num_blocks
         chunk_count += 1
 
-        # Insert to database after processing insert_chunk_threshold chunks
-        if chunk_count >= insert_chunk_threshold:
+        # Save after insert_chunk_threshold chunks and at the end, also when no
+        # P2PK address was found: the scanned blocks still have to be recorded.
+        if chunk_count >= insert_chunk_threshold or current_block > end_block:
             # Calculate stats for logging
-            total_balance_delta = sum(
-                info[3] if len(info) >= 4 else 0 for info in p2pk_addresses.values()
-            )
-            reused_count = sum(
-                1 for info in p2pk_addresses.values() if len(info) >= 5 and info[4]
-            )
+            total_balance_delta = sum(info[3] for info in p2pk_addresses.values())
+            reused_count = sum(1 for info in p2pk_addresses.values() if info[4])
             print(
                 f"Processed {chunk_count} chunks ({chunk_count * chunk_size} blocks), inserting {len(p2pk_addresses)} P2PK addresses to p2pk_status table..."
             )
             print(
                 f"  Balance delta: {total_balance_delta:+,} satoshis, Reused addresses: {reused_count}"
             )
-            inserted = _insert_p2pk_addresses_to_db(p2pk_addresses)
+            inserted = _save_p2pk_blocks(
+                p2pk_addresses, unsaved_from, current_block - 1
+            )
             total_inserted += inserted
             print(
                 f"Inserted/updated {inserted} P2PK addresses in p2pk_status. Total so far: {total_inserted}"
             )
             # Clear the dictionary to free memory
             p2pk_addresses = {}
+            unsaved_from = current_block
             chunk_count = 0
         elif len(p2pk_addresses) > 0 and len(p2pk_addresses) % 1000 == 0:
             print(
                 f"Processed {chunk_count} chunks, found {len(p2pk_addresses)} P2PK addresses in memory so far..."
             )
-
-    # Insert any remaining addresses at the end
-    if p2pk_addresses:
-        total_balance_delta = sum(
-            info[3] if len(info) >= 4 else 0 for info in p2pk_addresses.values()
-        )
-        reused_count = sum(
-            1 for info in p2pk_addresses.values() if len(info) >= 5 and info[4]
-        )
-        print(
-            f"Inserting remaining {len(p2pk_addresses)} P2PK addresses to p2pk_status table..."
-        )
-        print(
-            f"  Balance delta: {total_balance_delta:+,} satoshis, Reused addresses: {reused_count}"
-        )
-        inserted = _insert_p2pk_addresses_to_db(p2pk_addresses)
-        total_inserted += inserted
-        print(
-            f"Inserted/updated {inserted} P2PK addresses in p2pk_status. Total: {total_inserted}"
-        )
 
     if total_inserted == 0:
         print("No P2PK addresses found in the scanned blocks")
@@ -883,16 +892,17 @@ def main():
         print("No blocks found in block_log. Skipping reuse check.")
 
     # Step 3: Track all P2PK addresses until the latest block
+    p2pk_error = None
     latest_block = get_latest_block_height()
     if latest_block is not None:
-        print(f"\nTracking all P2PK addresses from block 1 to {latest_block}...")
-        # Track P2PK addresses from the beginning until latest block
-        chunk_size = 10
-        start_block = 1
-        total_p2pk = track_p2pk_addresses_from_blocks(
-            start_block, latest_block, chunk_size
-        )
-        print(f"\nTotal P2PK addresses tracked: {total_p2pk}")
+        print(f"\nTracking all P2PK addresses up to block {latest_block}...")
+        try:
+            total_p2pk = track_p2pk_addresses_from_blocks(latest_block, chunk_size=10)
+            print(f"\nTotal P2PK addresses tracked: {total_p2pk}")
+        except P2PKScanError as e:
+            # The remaining steps don't use p2pk_status, so finish them first.
+            p2pk_error = e
+            print(f"P2PK tracking stopped: {e}")
     else:
         print("No blocks found in block_log. Skipping P2PK tracking.")
 
@@ -900,6 +910,14 @@ def main():
     calculate_address_stats()
 
     get_biggest_and_oldest_address()
+
+    if p2pk_error is not None:
+        print(
+            f"Fatal: P2PK tracking is incomplete ({p2pk_error}). "
+            "Run this again to continue from the last saved block."
+        )
+        db.shutdown_pool()
+        sys.exit(1)
 
     print("\n" + "=" * 70)
     print("Address processing complete!")
