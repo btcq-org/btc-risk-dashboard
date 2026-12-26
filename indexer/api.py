@@ -281,24 +281,12 @@ def stats_overview():
         # Get total_utxo count
         utxo_count = stats_dict.get("total_utxo", 0)
 
-        # Get all script type counts
-        script_type_counts = {}
-        script_types = [
-            "P2TR",
-            "P2WPKH",
-            "P2PKH",
-            "P2SH",
-            "P2MS",
-            "P2WSH",
-            "P2PK",
-            "P2PR",
-            "unknown",
-            "Bech32",
-        ]
-        for script_type in script_types:
-            key = f"{script_type}_count"
-            if key in stats_dict:
-                script_type_counts[script_type] = stats_dict[key]
+        # Outputs per script type: every "<type>_count" key the indexer writes
+        script_type_counts = {
+            key.removesuffix("_count"): value
+            for key, value in stats_dict.items()
+            if key.endswith("_count")
+        }
 
         # Latest block and block count in one statement, so both come from
         # the same snapshot (under READ COMMITTED each statement gets its own,
@@ -339,12 +327,21 @@ def stats_overview():
             latest_block = None
             latest_block_height = None
 
-        # Distinct addresses created in the latest block: an index range scan
+        # All addresses ever seen, including those with no balance left. Summed
+        # from the few rows of address_stats: counting address_status itself
+        # would scan the largest table on every call.
+        cur.execute(
+            "SELECT COALESCE(SUM(count), 0)::bigint AS address_count FROM address_stats"
+        )
+        address_count = int(cur.fetchone()["address_count"])
+
+        # Distinct addresses paid in the latest block: an index range scan
         # on utxos_created_block_idx (one block's outputs).
+        latest_block_address_count = 0
         if latest_block_height is not None:
             cur.execute(
                 """
-                SELECT COUNT(DISTINCT address)::bigint AS address_count
+                SELECT COUNT(DISTINCT address)::bigint AS latest_block_address_count
                 FROM utxos
                 WHERE address IS NOT NULL
                   AND address <> ''
@@ -352,18 +349,14 @@ def stats_overview():
             """,
                 (latest_block_height,),
             )
-            address_row = cur.fetchone()
-            address_count = (
-                int(address_row["address_count"])
-                if address_row and address_row["address_count"]
-                else 0
+            latest_block_address_count = int(
+                cur.fetchone()["latest_block_address_count"]
             )
-        else:
-            address_count = 0
 
         return {
             "utxo_count": utxo_count,
             "address_count": address_count,
+            "latest_block_address_count": latest_block_address_count,
             "script_type_counts": script_type_counts,
             "scanned_blocks": scanned_blocks,
             "latest_block": latest_block,

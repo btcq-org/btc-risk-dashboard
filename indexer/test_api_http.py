@@ -46,7 +46,8 @@ ANSWERS = {
             "latest_block_scanned_at": datetime.datetime(2026, 1, 2),
         }
     ],
-    r"COUNT\(DISTINCT address\)": [{"address_count": 3}],
+    r"COUNT\(DISTINCT address\)": [{"latest_block_address_count": 3}],
+    r"AS address_count FROM address_stats": [{"address_count": 345}],
     r"FROM block_log ORDER BY": [BLOCK_ROW],
     r"FROM address_status WHERE address = (%s|ANY\(%s\))$": [ADDR_ROW],
     r"FROM address_status ORDER BY created_block": [ADDR_ROW] * 3,
