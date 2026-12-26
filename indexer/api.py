@@ -737,10 +737,9 @@ def address_utxo_stats(q: str = Query(..., min_length=1)):
 
     ``pubkey_exposed`` is about the key, not the address string. A P2PKH or
     P2WPKH address shares its key hash with the other standard addresses of
-    that key (``same_key_addresses``: P2PKH, P2WPKH, P2SH-P2WPKH, in the
-    configured network's encoding and, where it differs, in the mainnet
-    encoding the indexer falls back to; P2PK outputs are stored under the
-    key's mainnet P2PKH address), and all of them are checked.
+    that key (``same_key_addresses``: P2PKH, P2WPKH, P2SH-P2WPKH; P2PK
+    outputs are stored under the key's P2PKH address), and all of them are
+    checked.
       - true: an output holds the key in its script (P2PK, P2MS, P2TR), or
         one of these addresses has spent and the spend reveals the key
         (``reused``, or a row still marked spent by the pre-2025-11 indexer).

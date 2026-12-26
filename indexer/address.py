@@ -18,12 +18,16 @@ import sys
 
 import psycopg2.errors
 from psycopg2.extras import execute_values, RealDictCursor
-from pycoin.symbols.btc import network
 
 from . import config
 from . import db
 from .block_data import BIP30_DUPLICATE_COINBASES
-from .main import rpc_batch_call, RPCBatchError
+from .main import (
+    check_address_encoding,
+    check_node_network,
+    rpc_batch_call,
+    RPCBatchError,
+)
 from .utils import detect_script_type, address_from_vout, btc_to_sat
 
 DB_PAGE_ROWS = config.DB_PAGE_ROWS
@@ -274,26 +278,9 @@ def check_address_reuse_from_blocks(start_block: int, num_blocks: int = 10):
                 # With verbose=4, VIN contains prevout with address information
                 prevout = vin.get("prevout", {})
                 if prevout:
-                    # Get address from scriptPubKey.addresses or scriptPubKey.address
-                    script_pub_key = prevout.get("scriptPubKey", {})
-                    if script_pub_key:
-                        addresses = script_pub_key.get("addresses", [])
-                        address = script_pub_key.get("address")
-                        script_hex = script_pub_key.get("hex")
-                        if addresses and len(addresses) > 0:
-                            reused_addresses.add(addresses[0])
-                        elif address:
-                            reused_addresses.add(address)
-                        elif script_hex:
-                            try:
-                                paddress = network.address.for_script(
-                                    bytes.fromhex(script_hex)
-                                )
-                                if paddress and str(paddress):
-                                    reused_addresses.add(str(paddress))
-                            except Exception:
-                                # Skip if we can't parse the script
-                                pass
+                    address = address_from_vout(prevout)
+                    if address:
+                        reused_addresses.add(address)
 
     if not reused_addresses:
         print("No reused addresses found in the checked blocks")
@@ -528,26 +515,7 @@ def track_p2pk_addresses_from_blocks(
                             # Check if this is a P2PK script type
                             script_type = detect_script_type(script_pub_key)
                             if script_type == "P2PK":
-                                # Extract address from the prevout
-                                addresses = script_pub_key.get("addresses", [])
-                                address = script_pub_key.get("address")
-                                script_hex = script_pub_key.get("hex")
-
-                                p2pk_address = None
-                                if addresses and len(addresses) > 0:
-                                    p2pk_address = addresses[0]
-                                elif address:
-                                    p2pk_address = address
-                                elif script_hex:
-                                    try:
-                                        paddress = network.address.for_script(
-                                            bytes.fromhex(script_hex)
-                                        )
-                                        if paddress:
-                                            p2pk_address = str(paddress)
-                                    except Exception:
-                                        pass
-
+                                p2pk_address = address_from_vout(prevout)
                                 if p2pk_address:
                                     # Get the value from prevout (this is being spent, so negative)
                                     prevout_value = btc_to_sat(prevout.get("value", 0))
@@ -597,18 +565,6 @@ def track_p2pk_addresses_from_blocks(
 
                     # Extract address from the scriptPubKey
                     address = address_from_vout(vout)
-                    if not address:
-                        # For P2PK, we might need to derive address from script hex
-                        script_hex = script_pub_key.get("hex")
-                        if script_hex:
-                            try:
-                                script_bytes = bytes.fromhex(script_hex)
-                                paddress = network.address.for_script(script_bytes)
-                                if paddress:
-                                    address = str(paddress)
-                            except Exception:
-                                pass
-
                     if address:
                         # Track the earliest block where this address appears and add value (positive from VOUT)
                         if address not in p2pk_addresses:
@@ -853,6 +809,15 @@ def main():
 
     # Initialize schema (run address.sql)
     schema_init()
+
+    # Addresses are derived in the encoding of NETWORK
+    try:
+        check_node_network()
+        check_address_encoding()
+    except Exception as e:
+        print(f"Fatal: {e}")
+        db.shutdown_pool()
+        sys.exit(1)
 
     # Step 1: Calculate addresses from UTXOs table
     try:

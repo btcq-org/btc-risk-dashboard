@@ -834,9 +834,7 @@ def test_address_filters_spent_rows_unless_confirmed_absent(
     assert not any("SELECT 1 FROM utxos" in s for s in cur.sql())  # no index-only
 
 
-def test_testnet_address_checks_both_encodings(monkeypatch, fake, client):
-    """Core reports testnet addresses, but the indexer's fallback stores
-    P2PK outputs (and all of BLK mode) in mainnet encoding."""
+def test_testnet_address_checks_its_testnet_siblings(monkeypatch, fake, client):
     monkeypatch.setattr(api.config, "NETWORK", "testnet")
     tb = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
     status = dict(STATUS_ROW, reused=False, script_pub_type="P2WPKH")
@@ -847,9 +845,6 @@ def test_testnet_address_checks_both_encodings(monkeypatch, fake, client):
         [
             "mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r",
             "2NAUYAHhujozruyzpsFRP63mbrdaU5wnEpN",
-            P2PKH,
-            P2WPKH,
-            P2SH_P2WPKH,
         ]
     )
     assert body["pubkey_exposed"] is True

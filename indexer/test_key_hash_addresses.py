@@ -7,6 +7,7 @@ import hashlib
 
 import pytest
 
+from indexer import config
 from indexer.utils import address_from_vout, key_hash_addresses
 
 # ---------------------------------------------------------------- RIPEMD-160
@@ -155,6 +156,8 @@ G_HASH = "751e76e8199196d454941c45d1b3a323f1433bd6"
 NETWORKS = [
     ("mainnet", 0x00, 0x05, "bc"),
     ("testnet", 0x6F, 0xC4, "tb"),
+    ("testnet4", 0x6F, 0xC4, "tb"),
+    ("signet", 0x6F, 0xC4, "tb"),
     ("regtest", 0x6F, 0xC4, "bcrt"),
 ]
 
@@ -182,28 +185,23 @@ def test_reference_encoders_match_published_vectors():
 @pytest.mark.parametrize("network,p2pkh_v,p2sh_v,hrp", NETWORKS)
 def test_family_matches_independent_derivation(network, p2pkh_v, p2sh_v, hrp):
     want = expected(p2pkh_v, p2sh_v, hrp)
-    mainnet = expected(0x00, 0x05, "bc")
-    # The indexer stores pycoin's mainnet encoding when Core gives no address
-    # (every P2PK output; every output in BLK mode), so off mainnet both
-    # encodings are looked up.
-    want_all = {**want, **mainnet}
     # Looked up from either key-hash address (not the wrapped one: its key
     # hash can't be read back from a script hash).
     for address in (a for a, kind in want.items() if kind != "P2SH-P2WPKH"):
         family = key_hash_addresses(address, network)
-        assert family["addresses"] == want_all, address
-        assert family["p2pk_host"] == base58check(0x00, hash160(G))
-    # A mainnet-encoded address stored by that fallback resolves too.
-    assert key_hash_addresses(base58check(0x00, hash160(G)), network)["addresses"] == (
-        want_all
-    )
+        assert family["addresses"] == want, address
+        assert family["p2pk_host"] == base58check(p2pkh_v, hash160(G))
 
 
-def test_p2pk_output_is_stored_under_the_mainnet_p2pkh_host():
+@pytest.mark.parametrize("network,p2pkh_v,p2sh_v,hrp", NETWORKS)
+def test_p2pk_output_is_stored_under_the_p2pk_host(
+    monkeypatch, network, p2pkh_v, p2sh_v, hrp
+):
+    monkeypatch.setattr(config, "NETWORK", network)
     script = "21" + G.hex() + "ac"  # P2PK: no address from Core
-    assert address_from_vout({"scriptPubKey": {"hex": script}}) == base58check(
-        0x00, hash160(G)
-    )
+    address = address_from_vout({"scriptPubKey": {"hex": script}})
+    assert address == base58check(p2pkh_v, hash160(G))
+    assert address == key_hash_addresses(address, network)["p2pk_host"]
 
 
 @pytest.mark.parametrize(
@@ -215,8 +213,9 @@ def test_p2pk_output_is_stored_under_the_mainnet_p2pkh_host():
         ("3P14159f73E4gFr7JterCCQh9QjiTjiZrG", "mainnet"),
         ("bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr", "mainnet"),
         ("not an address", "mainnet"),
-        # A testnet address on a mainnet API, an unknown network.
+        # Another network's address, an unknown network.
         (segwit_v0("tb", hash160(G)), "mainnet"),
+        (segwit_v0("bc", hash160(G)), "testnet"),
         (segwit_v0("bc", hash160(G)), "nonsense"),
     ],
 )

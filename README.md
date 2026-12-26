@@ -38,6 +38,9 @@ Needs Docker with Compose, and Python 3.10 or newer.
    It creates the schema, catches up with the node and then follows new blocks. It stops at the start if the node
    is on another network than `NETWORK`. Use one database per network.
 
+   Older versions stored mainnet addresses in test-network databases. The indexer refuses to continue those:
+   delete their data with `.venv/bin/python -m indexer.cmd.nuke` and index again.
+
 5. Run the API, in another shell with `.env` loaded the same way:
 
    ```bash

@@ -101,6 +101,31 @@ def check_node_network():
         )
 
 
+def check_address_encoding():
+    """Raise RuntimeError if the database of a test network holds mainnet
+    addresses, as older versions stored them (all of BLK mode, and P2PK outputs).
+
+    Continuing would split an address between its old and its new text, with a
+    wrong balance and "reused" flag under both. Scans address_status, which is
+    small on test networks; mainnet databases can't be affected.
+    """
+    if NETWORK == "mainnet":
+        return
+    with db.get_db_cursor() as cur:
+        cur.execute(
+            "SELECT address FROM address_status"
+            " WHERE address LIKE '1%' OR address LIKE '3%' OR address LIKE 'bc1%'"
+            " LIMIT 1"
+        )
+        row = cur.fetchone()
+    if row:
+        raise RuntimeError(
+            f"this {NETWORK} database has addresses in mainnet format ({row[0]}), "
+            "written by an older version. Index it again: python -m "
+            "indexer.cmd.nuke deletes its data."
+        )
+
+
 def rpc_call(method, params=None):
     payload = json.dumps(
         {
@@ -1339,6 +1364,7 @@ def main():
 
     try:
         check_node_network()
+        check_address_encoding()
     except Exception as e:
         print(f"\nFatal: {e}")
         db.shutdown_pool()

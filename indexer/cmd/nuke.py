@@ -31,7 +31,16 @@ def nuke_schema():
         cur.execute("DROP MATERIALIZED VIEW IF EXISTS block_stats CASCADE;")
 
         # Drop all tables
-        tables = ["addresses", "block_log", "utxos", "schema_initialized"]
+        # (stats must go too: a new index would add to the old totals)
+        tables = [
+            "addresses",
+            "block_log",
+            "utxos",
+            "stats",
+            "p2pk_status",
+            "address_global_stats",
+            "schema_initialized",
+        ]
         for table in tables:
             print(f"Dropping table: {table}")
             cur.execute(f"DROP TABLE IF EXISTS {table} CASCADE;")
