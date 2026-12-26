@@ -20,15 +20,13 @@ class ShutdownRequested(Exception):
 
 # Import script type detection utilities
 try:
-    from .utils import get_script_type
-    from pycoin.symbols.btc import network
+    from .utils import get_script_type, script_address
 except ImportError:
     # If running as standalone script, import from utils module
     import sys
 
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from indexer.utils import get_script_type
-    from pycoin.symbols.btc import network
+    from indexer.utils import get_script_type, script_address
 
 # Bitcoin block file magic bytes (as stored in file, little-endian)
 # When read as little-endian uint32, these become:
@@ -117,9 +115,7 @@ def read_tx(f, xor_key: bytes = None) -> Dict[str, Any]:
         try:
             # Try to get address from script
             try:
-                address = network.address.for_script(script)
-                if address:
-                    address = str(address)
+                address = script_address(script)
             except Exception:
                 pass
 

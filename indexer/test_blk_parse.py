@@ -122,7 +122,18 @@ PK33 = "02" + "33" * 32
         ("21" + PK33 + "ac", "P2PK"),
         (GENESIS_PUBKEY_SCRIPT, "P2PK"),
         ("51" + "21" + PK33 + "21" + PK33 + "52ae", "P2MS"),
-        ("6a0568656c6c6f", "unknown"),  # OP_RETURN
+        # OP_RETURN with data pushes only, as Core's "nulldata"
+        ("6a", "OP_RETURN"),
+        ("6a0568656c6c6f", "OP_RETURN"),
+        ("6a5d03010203", "OP_RETURN"),
+        ("6a4c0100", "OP_RETURN"),
+        ("6a4d0100ff", "OP_RETURN"),
+        ("6a4e01000000ff", "OP_RETURN"),
+        ("6a60", "OP_RETURN"),
+        ("6aac", "unknown"),  # not a push
+        ("6a0568656c", "unknown"),  # push past the end
+        ("6a4c", "unknown"),
+        ("6a4d01", "unknown"),
     ],
 )
 def test_get_script_type(script_hex, expected):

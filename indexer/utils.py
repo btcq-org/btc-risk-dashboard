@@ -42,9 +42,25 @@ def detect_script_type(spk: Dict[str, Any]) -> Optional[str]:
         "P2WPKH": "P2WPKH",
         "P2WSH": "P2WSH",
         "P2TR": "P2TR",
+        "OP_RETURN": "OP_RETURN",
     }
 
     return script_type_map.get(t, "nonstandard")
+
+
+def script_address(script: bytes) -> Optional[str]:
+    """The (mainnet) address of an output script, or None if it has none.
+
+    pycoin returns placeholder text instead of None: "(nulldata <hex>)" for
+    OP_RETURN and "???" for bare multisig and unknown scripts. Stored as
+    addresses, these add a permanent address_status row per OP_RETURN, lump
+    unrelated outputs together, and fail the whole block once the text is too
+    long for the primary key index (an OP_RETURN of a few kB).
+    """
+    address = network.address.for_script(script)
+    if not address or address.startswith("(") or "?" in address:
+        return None
+    return str(address)
 
 
 def address_from_vout(v: Dict[str, Any]) -> Optional[str]:
@@ -63,19 +79,47 @@ def address_from_vout(v: Dict[str, Any]) -> Optional[str]:
 
     script_hex = v.get("scriptPubKey", {}).get("hex")
     if script_hex:
-        script_bytes = bytes.fromhex(script_hex)
-        address = network.address.for_script(script_bytes)
-        if address:
-            return str(address)
+        # Core reports no address for P2PK, which is stored under its key's P2PKH one
+        return script_address(bytes.fromhex(script_hex))
 
     return None
 
 
+def is_null_data(script: bytes) -> bool:
+    """Whether Bitcoin Core calls this script "nulldata": OP_RETURN followed by
+    nothing but complete data pushes (or the small-number opcodes)."""
+    if script[:1] != b"\x6a":
+        return False
+    i = 1
+    while i < len(script):
+        op = script[i]
+        i += 1
+        if op > 0x60:  # beyond OP_16: not a push
+            return False
+        if op <= 0x4B:
+            size = op
+        elif op <= 0x4E:  # OP_PUSHDATA1/2/4: size in the next 1, 2 or 4 bytes
+            width = 1 << (op - 0x4C)
+            if i + width > len(script):
+                return False
+            size = int.from_bytes(script[i : i + width], "little")
+            i += width
+        else:
+            size = 0
+        i += size
+        if i > len(script):
+            return False
+    return True
+
+
 def get_script_type(script_hex: str, address: str) -> str:
     """
-    Classifies scriptPubKey hex into one of: P2PK, P2PKH, P2SH, P2MS, P2WPKH, P2WSH, P2TR.
+    Classifies scriptPubKey hex into one of: P2PK, P2PKH, P2SH, P2MS, P2WPKH, P2WSH, P2TR, OP_RETURN.
     """
     script = bytes.fromhex(script_hex)
+
+    if is_null_data(script):
+        return "OP_RETURN"
 
     def disassemble():
         opcodes = {
