@@ -20,7 +20,12 @@ from psycopg2.extras import execute_values
 from . import config
 from . import db
 from .block_data import _extract_block_data as _extract_block_data_core
-from .utils import get_script_type
+from .utils import (
+    SATS_PER_BTC,
+    max_supply_sat,
+    output_script_type,
+    script_address,
+)
 
 # ========================
 # CONFIGURATION (from indexer.config)
@@ -681,6 +686,29 @@ def upsert_stats(cur, stats_batch: List[tuple], *, absolute: bool = False):
     execute_values(cur, stats_upsert_sql, stats_batch)
 
 
+def warn_if_supply_impossible(cur, height):
+    """Log a warning if stats.total_balance_sat is more than was ever mined.
+
+    Call it after updating stats, in the same transaction; height is the last
+    block they include. Returns whether it warned. Indexing goes on: the total
+    is wrong because of earlier blocks or a bad import, not because of this one.
+    """
+    cur.execute("SELECT value FROM stats WHERE key = 'total_balance_sat'")
+    row = cur.fetchone()
+    if row is None or height is None:
+        return False
+    total, limit = row[0], max_supply_sat(height, NETWORK)
+    if total <= limit:
+        return False
+    print(
+        f"WARNING: total_balance_sat is {total / SATS_PER_BTC:,.8f} BTC, "
+        f"{(total - limit) / SATS_PER_BTC:,.8f} BTC more than can have been mined "
+        f"by block {height}. Outputs are missing from utxos or were never removed; "
+        'see "Correcting the total supply" in README.md.'
+    )
+    return True
+
+
 def recalculate_stats_from_db(cur):
     """
     Recalculate all stats from the current state of the utxos table using SQL.
@@ -744,6 +772,10 @@ def recalculate_stats_from_db(cur):
         )
         AND key NOT IN ('total_utxo', 'total_balance_sat')
     """)
+
+    cur.execute("SELECT MAX(block_height) FROM block_log")
+    row = cur.fetchone()
+    warn_if_supply_impossible(cur, row and row[0])
 
 
 def schema_init():
@@ -943,6 +975,7 @@ def process_single_block(height):
                 net_type_balances,
             )
             upsert_stats(cur, stats_batch)
+            warn_if_supply_impossible(cur, height)
 
             # Update address_stats table for affected script types
             update_address_stats_incremental(cur, vout_rows, deleted_utxos)
@@ -1173,6 +1206,7 @@ def process_range_legacy(start_height, end_height, chunk_size=CHUNK_SIZE):
                     net_type_balances,
                 )
                 upsert_stats(cur, stats_batch)
+                warn_if_supply_impossible(cur, chunk_end)
 
             db_time = time.time() - db_start
             print(
@@ -1184,16 +1218,18 @@ def process_range_legacy(start_height, end_height, chunk_size=CHUNK_SIZE):
 
 
 def read_utxo(height: int = 840_000, batch_size: int = 1_000_000):
+    """Fill utxos and its totals in stats from ./data/utxo.csv, a dump of the
+    UTXO set at height.
+
+    Every coin must be stored, also one without an address. One left out is
+    never found when it is spent, so nothing is subtracted for it while the
+    outputs it pays for are added, and the total supply grows.
+    """
     batch: List[tuple] = []
     type_counts: Dict[str, int] = defaultdict(int)
+    type_balances: Dict[str, int] = defaultdict(int)
     total_utxo = 0
-
-    insert_sql = """
-        INSERT INTO utxos (
-            txid, vout, address, value_sat, script_pub_key_hex, script_pub_type,
-            created_block, created_block_timestamp
-        ) VALUES %s
-    """
+    total_balance_sat = 0
 
     with db.get_db_cursor() as cur:
         cur.execute("ALTER TABLE utxos DROP CONSTRAINT utxos_pkey;")
@@ -1218,12 +1254,12 @@ def read_utxo(height: int = 840_000, batch_size: int = 1_000_000):
                 block_height = int(fields[2].strip())
                 amount = int(fields[3].strip())
                 script_pub_key = fields[4].strip()
-                address = fields[5].strip()
-                script_type = get_script_type(script_pub_key, address)
-                type_counts[script_type] += 1
-
-                if address == "":
-                    continue
+                # The dump has no address for P2PK, which is stored under its
+                # key's P2PKH one. NULL if the script has none.
+                address = fields[5].strip() or script_address(
+                    bytes.fromhex(script_pub_key)
+                )
+                script_type = output_script_type(script_pub_key)
 
                 row_tuple = (
                     txid,
@@ -1238,6 +1274,9 @@ def read_utxo(height: int = 840_000, batch_size: int = 1_000_000):
 
                 batch.append(row_tuple)
                 total_utxo += 1
+                total_balance_sat += amount
+                type_counts[script_type] += 1
+                type_balances[script_type] += amount
 
                 if len(batch) >= batch_size:
                     print(
@@ -1252,7 +1291,7 @@ def read_utxo(height: int = 840_000, batch_size: int = 1_000_000):
                     print(f"Inserting batch of {len(batch)} rows...", file=sys.stderr)
                     insert_start = time.time()
                     with db.get_db_cursor() as cur:
-                        execute_values(cur, insert_sql, batch, page_size=1000)
+                        bulk_insert_utxos_copy(cur, batch)
                         cur.connection.commit()
                     insert_time = time.time() - insert_start
                     rows_per_sec = len(batch) / insert_time
@@ -1270,14 +1309,16 @@ def read_utxo(height: int = 840_000, batch_size: int = 1_000_000):
                 )
                 continue
 
-    stats_batch = prepare_stats_batch(total_utxo, dict(type_counts))
+    stats_batch = prepare_stats_batch(
+        total_utxo, type_counts, total_balance_sat, type_balances
+    )
 
     final_insert_start = time.time()
     print(f"Inserting final batch of {len(batch)} rows...", file=sys.stderr)
     with db.get_db_cursor() as cur:
         if len(batch) > 0:
             final_batch_start = time.time()
-            execute_values(cur, insert_sql, batch, page_size=1000)
+            bulk_insert_utxos_copy(cur, batch)
             final_batch_time = time.time() - final_batch_start
             if final_batch_time > 0:
                 rows_per_sec = len(batch) / final_batch_time
@@ -1286,6 +1327,7 @@ def read_utxo(height: int = 840_000, batch_size: int = 1_000_000):
                     file=sys.stderr,
                 )
         upsert_stats(cur, stats_batch, absolute=True)
+        warn_if_supply_impossible(cur, height)
 
         index_start = time.time()
         # Check if primary key exists before adding it

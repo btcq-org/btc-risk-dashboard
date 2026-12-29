@@ -258,6 +258,30 @@ def get_script_type(script_hex: str, address: str) -> str:
     return "unknown"
 
 
+def output_script_type(script_hex: str) -> str:
+    """The script_pub_type stored for an output, given only its script.
+
+    The label it gets when indexed from a block: get_script_type() says "unknown"
+    where Bitcoin Core, and so the RPC mode, says "nonstandard".
+    """
+    return detect_script_type({"type": get_script_type(script_hex, "")})
+
+
+def max_supply_sat(height: int, network_name: str = "mainnet") -> int:
+    """All the satoshis that blocks 0 to height can have created.
+
+    An upper bound for the unspent outputs: the genesis coinbase can't be spent
+    (and isn't indexed), and some miners claimed less than they were allowed to.
+    """
+    interval = 150 if network_name == "regtest" else 210_000
+    blocks, subsidy, total = height + 1, 50 * SATS_PER_BTC, 0
+    while blocks > 0 and subsidy > 0:
+        total += min(blocks, interval) * subsidy
+        blocks -= interval
+        subsidy //= 2
+    return total
+
+
 def _key_hash(net, address: str) -> Optional[bytes]:
     try:
         script = net.contract.for_address(address)
