@@ -25,6 +25,7 @@ try:
         prepare_stats_batch,
         upsert_stats,
         update_address_stats_incremental,
+        warn_if_supply_impossible,
     )
 except ImportError:
     # Fallback if main.py is not available
@@ -36,6 +37,7 @@ except ImportError:
     prepare_stats_batch = None
     upsert_stats = None
     update_address_stats_incremental = None
+    warn_if_supply_impossible = None
 
 
 def process_range(
@@ -65,6 +67,7 @@ def process_range(
         or prepare_stats_batch is None
         or upsert_stats is None
         or update_address_stats_incremental is None
+        or warn_if_supply_impossible is None
     ):
         raise ImportError(
             "Database functions not available. Ensure main.py is importable."
@@ -279,6 +282,7 @@ def process_range(
                     net_type_balances,
                 )
                 upsert_stats(cur, stats_batch)
+                warn_if_supply_impossible(cur, chunk_end)
 
                 # Skip address_stats refresh during catch-up to avoid rescanning
                 # large portions of address_status on every chunk. Live sync still

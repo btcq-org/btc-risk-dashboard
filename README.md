@@ -74,7 +74,8 @@ export BLOCK_INDEX_DIR=~/block-index
 ### Starting from a UTXO dump
 
 `IS_UTXO=1 python -m indexer.main` fills `utxos` from `./data/utxo.csv` instead of processing blocks. The height of
-the dump is fixed in the code (`read_utxo()` in `indexer/main.py`). Run `python -m indexer.address` afterwards: it
+the dump is fixed in the code (`main()` in `indexer/main.py`). Every line is `txid:vout`, coinbase flag, height,
+amount in satoshis, script and address; the address may be empty. Run `python -m indexer.address` afterwards: it
 fills in the address balances that `/search` and `/address` need. A database indexed from the first block doesn't
 need this step.
 
@@ -168,6 +169,64 @@ After bootstrapping from a UTXO dump, `python -m indexer.address` fills in the b
 indexer stopped. It can be run again safely: the P2PK scan (`p2pk_status`) continues after the last block it
 saved. The first run after upgrading from a version that didn't record this empties `p2pk_status` and scans
 again from block 1, which also corrects balances that earlier runs counted more than once.
+
+## Correcting the total supply
+
+After every update of the totals, the indexer logs `WARNING: total_balance_sat is …` if there are more bitcoins
+than can have been mined by that block. Then outputs are missing from `utxos`, or were never removed from it.
+
+Older versions left out every output without an address when starting from a UTXO dump, above all the old P2PK
+ones. `indexer.cmd.backfill_utxos` compares `utxos` with a snapshot from Bitcoin Core (version 28 or later) and
+adds what is missing. Don't recalculate the totals before that: they would lose the missing outputs' value.
+
+1. Stop the indexer, and leave it stopped until step 5. Look up its last block:
+
+   ```sql
+   SELECT block_height, block_hash FROM block_log ORDER BY block_height DESC LIMIT 1;
+   ```
+
+2. Take a snapshot of exactly that block. The node goes back to it for this and stops syncing meanwhile. The path
+   is on the node's machine (in the container, with Docker). On mainnet the file is about 10 GB.
+
+   ```bash
+   bitcoin-cli -rpcclienttimeout=0 -named dumptxoutset path=/path/to/utxo.dat rollback=HEIGHT
+   ```
+
+3. Compare. This changes nothing, but its temporary tables need disk space on the database server: about 60 GB on
+   mainnet. Check that it is free, because a full disk stops PostgreSQL.
+
+   ```bash
+   python -m indexer.cmd.backfill_utxos /path/to/utxo.dat
+   ```
+
+   It lists the missing outputs by type, outputs with a wrong amount, and outputs that aren't in the snapshot.
+   Older versions stored about 8% of the amounts 1 satoshi too low, and kept the outputs of reorganized blocks.
+
+4. Back up the database, then write. `--fix-existing` also corrects those amounts and deletes the outputs that
+   aren't in the snapshot; without it, only missing outputs are added.
+
+   ```bash
+   python -m indexer.cmd.backfill_utxos /path/to/utxo.dat --apply --fix-existing
+   ```
+
+   It is one transaction, and rolls back if the new total isn't the expected one.
+
+5. Recalculate the totals, then the [address balances](#rebuilding-address-balances), and start the indexer:
+
+   ```bash
+   IS_RECALC=1 python -m indexer.main
+   psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U indexer -d postgres -f scripts/repair_balances.sql
+   ```
+
+To check the result before starting the indexer: this must be the `Snapshot total` that step 3 printed, in
+satoshis. A snapshot has no outputs that Bitcoin Core treats as unspendable, so they are subtracted.
+
+```sql
+SELECT (SELECT value FROM stats WHERE key = 'total_balance_sat')
+     - COALESCE(SUM(value_sat) FILTER (
+           WHERE script_pub_key_hex LIKE '6a%' OR length(script_pub_key_hex) > 20000), 0)
+FROM utxos;
+```
 
 ## Correcting old OP_RETURN and placeholder rows
 
